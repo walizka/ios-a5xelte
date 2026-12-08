@@ -19,7 +19,8 @@ import sys
 import tempfile
 import time
 
-DEV = '/dev/block/platform/155a0000.ufs/by-name/USERDATA'
+# Galaxy S10 (beyond1lte): HERO_USERDATA=/dev/block/by-name/userdata
+DEV = os.environ.get('HERO_USERDATA', '/dev/block/platform/155a0000.ufs/by-name/USERDATA')
 CHUNK = 64 << 20
 MIB = 1 << 20
 

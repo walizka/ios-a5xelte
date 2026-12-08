@@ -1,0 +1,846 @@
+diff --git a/bsd/conf/Makefile.template b/bsd/conf/Makefile.template
+index 7dee125..3099911 100644
+--- a/bsd/conf/Makefile.template
++++ b/bsd/conf/Makefile.template
+@@ -45,7 +45,7 @@ CFLAGS+= -include meta_features.h -DDRIVER_PRIVATE \
+ SFLAGS+= -include meta_features.h
+ 
+ # This provider is built into SWEET; other boards use their normal kext.
+-ifneq ($(filter $(CURRENT_MACHINE_CONFIG),SWEET A5XELTE HEROLTE),)
++ifneq ($(filter $(CURRENT_MACHINE_CONFIG),SWEET A5XELTE HEROLTE BEYOND1LTE),)
+ SWEET_PTHREAD_ROOT = $(SRCROOT)/bsd/pthread/sweet_libpthread
+ SWEET_PTHREAD_INC = -I$(SWEET_PTHREAD_ROOT) -I$(SWEET_PTHREAD_ROOT)/private -I$(SWEET_PTHREAD_ROOT)/include
+ sweet_pthread_init.o_INCFLAGS = $(SWEET_PTHREAD_INC)
+diff --git a/bsd/conf/files b/bsd/conf/files
+index b7047c1..58530dd 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -107,6 +107,7 @@ bsd/dev/memdev.c			standard
+ bsd/dev/sweet_ufs.c			standard
+ bsd/dev/a5xelte_emmc.c			standard
+ bsd/dev/herolte_ufs.c			standard
++bsd/dev/beyond1lte_keys.c		standard
+ bsd/dev/herolte_touch.c			standard
+ bsd/dev/herolte_battery.c		standard
+ bsd/dev/herolte_gpu.c			standard
+diff --git a/bsd/dev/a5xelte_keys.c b/bsd/dev/a5xelte_keys.c
+index 9576d7d..83cbae5 100644
+--- a/bsd/dev/a5xelte_keys.c
++++ b/bsd/dev/a5xelte_keys.c
+@@ -10,7 +10,8 @@
+  * active low.  S-Boot reads them too, so their mux is already set; the two
+  * DAT registers are sampled together (bits 0-7 GPA0, 8-15 GPA2).
+  */
+-#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++/* BEYOND1LTE (Galaxy S10) has its own pins: bsd/dev/beyond1lte_keys.c. */
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && !defined(ARM64_BOARD_CONFIG_BEYOND1LTE)
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <kern/clock.h>
+diff --git a/bsd/dev/beyond1lte_keys.c b/bsd/dev/beyond1lte_keys.c
+new file mode 100644
+index 0000000..56a72c0
+--- /dev/null
++++ b/bsd/dev/beyond1lte_keys.c
+@@ -0,0 +1,176 @@
++/*
++ * Galaxy S10 (SM-G973F, beyond1lte, Exynos 9820) GPIO keys.
++ *
++ * From Samsung's exynos9820-beyondlte_input_common.dtsi (gpio_keys): ALIVE
++ * pin controller at 0x15850000; Volume Up GPA0 pin 3, Volume Down GPA0 pin 4,
++ * Bixby GPA0 pin 6, Power GPA2 pin 4, all active low. S-Boot reads them too,
++ * so the mux and pulls are already set: this only reads the DAT registers
++ * (GPA0 +0x04, GPA2 +0x44) every 10 ms. Bixby is delivered as Home, as the
++ * Galaxy S9 ports do. Boot-arg b1keys_bixby=0 drops Bixby; b1keys_swap=1
++ * swaps the volume pins (the rev-20 board files list them the other way).
++ */
++#if defined(ARM64_BOARD_CONFIG_BEYOND1LTE)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <mach/mach_time.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/arm64/board_config.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern void sweet_hid_key(int key, int down);
++/* Last Power press (mach_absolute_time); SweetFramebuffer.cpp reads it. */
++extern uint64_t a5xelte_power_pressed_at;
++uint64_t a5xelte_power_pressed_at;
++
++#define B1_ALIVE_PA     0x15850000u
++#define B1_GPA0_CON     0x00u
++#define B1_GPA0_DAT     0x04u
++#define B1_GPA2_CON     0x40u
++#define B1_GPA2_DAT     0x44u
++
++static vm_offset_t b1_alive;
++static int b1_keys_sleep;
++static bool b1_keys_started;
++/* sweet_hid_key() order: power, volume up, volume down, home. Bits 0-7 GPA0, 8-15 GPA2. */
++static uint8_t b1_key_pins[4] = {8 + 4, 3, 4, 6};
++static unsigned b1_nkeys = 4;
++
++static uint32_t
++b1_keys_read(uint32_t offset)
++{
++	uint32_t value = *(volatile uint32_t *)(b1_alive + offset);
++	__asm__ volatile ("dmb oshld" ::: "memory");
++	return value;
++}
++
++static uint16_t
++b1_keys_sample(void)
++{
++	return (uint16_t)((b1_keys_read(B1_GPA0_DAT) & 0xff) |
++	       ((b1_keys_read(B1_GPA2_DAT) & 0xff) << 8));
++}
++
++static void
++b1_keys_wait(void)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(10, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&b1_keys_sleep, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static void
++b1_keys_thread(void *arg __unused, wait_result_t result __unused)
++{
++	uint16_t stable = b1_keys_sample();
++	uint16_t previous = stable;
++	unsigned repeated = 0;
++	for (;;) {
++		uint16_t sample = b1_keys_sample();
++		if (sample == previous) {
++			if (repeated < 2) {
++				repeated++;
++			}
++		} else {
++			previous = sample;
++			repeated = 0;
++		}
++		if (repeated == 2 && stable != sample) {
++			for (unsigned key = 0; key < b1_nkeys; key++) {
++				uint16_t bit = (uint16_t)(1u << b1_key_pins[key]);
++				if ((stable ^ sample) & bit) {
++					int down = !(sample & bit);
++					printf("BEYOND1LTE KEYS: key=%u down=%d gpio=%#x\n", key, down, sample);
++					if (key == 0 && down) {
++						a5xelte_power_pressed_at = mach_absolute_time();
++					}
++					sweet_hid_key((int)key, down);
++				}
++			}
++			stable = sample;
++		}
++		b1_keys_wait();
++	}
++}
++
++/*
++ * Boot-arg b1twrp=N: after N seconds, reboot into recovery (TWRP) the way
++ * Samsung's sec_reboot.c does for "recovery": INFORM2 = 0x12345678 (magic),
++ * INFORM3 = 0x12345674 (SEC_RESET_REASON_RECOVERY), SYSIP_DAT0 = 0xff
++ * (exynos-reboot.c REBOOT_MODE_RECOVERY), then SWRESET (+0x3a00, bit 1).
++ * A way back for bring-up boots that stop without a working touch screen.
++ */
++static void
++b1_twrp_thread(void *arg, wait_result_t result __unused)
++{
++	uint32_t seconds = (uint32_t)(uintptr_t)arg;
++	uint64_t deadline;
++	int ev;
++	printf("BEYOND1LTE: recovery reboot in %u s (b1twrp)\n", seconds);
++	clock_interval_to_deadline(seconds, NSEC_PER_SEC, &deadline);
++	(void)assert_wait_deadline(&ev, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++	vm_offset_t pmu = ml_io_map(BEYOND1LTE_PMU_PA, 0x4000);
++	if (!pmu) {
++		return;
++	}
++	printf("BEYOND1LTE: rebooting into recovery\n");
++	*(volatile uint32_t *)(pmu + BEYOND1LTE_PMU_INFORM2) = 0x12345678u;
++	*(volatile uint32_t *)(pmu + BEYOND1LTE_PMU_INFORM3) = 0x12345674u;
++	*(volatile uint32_t *)(pmu + BEYOND1LTE_PMU_SYSIP_DAT0) = 0xffu;
++	__asm__ volatile ("dsb sy" ::: "memory");
++	*(volatile uint32_t *)(pmu + BEYOND1LTE_PMU_SWRESET) = 1u << 1;
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++void beyond1lte_keys_init(void);
++
++void
++beyond1lte_keys_init(void)
++{
++	thread_t thread;
++	uint32_t bixby = 1, swap = 0;
++
++	if (b1_keys_started) {
++		return;
++	}
++	b1_keys_started = true;
++	uint32_t twrp = 0;
++	if (PE_parse_boot_argn("b1twrp", &twrp, sizeof(twrp)) && twrp > 0 &&
++	    kernel_thread_start(b1_twrp_thread, (void *)(uintptr_t)twrp, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++	uint32_t enabled = 1;
++	PE_parse_boot_argn("b1keys", &enabled, sizeof(enabled));
++	if (!enabled) {
++		printf("BEYOND1LTE KEYS: disabled\n");
++		return;
++	}
++	PE_parse_boot_argn("b1keys_bixby", &bixby, sizeof(bixby));
++	PE_parse_boot_argn("b1keys_swap", &swap, sizeof(swap));
++	if (!bixby) {
++		b1_nkeys = 3;
++	}
++	if (swap) {
++		b1_key_pins[1] = 4;
++		b1_key_pins[2] = 3;
++	}
++	b1_alive = ml_io_map(B1_ALIVE_PA, 0x1000);
++	if (!b1_alive) {
++		printf("BEYOND1LTE KEYS: ALIVE mapping failed\n");
++		return;
++	}
++	printf("BEYOND1LTE KEYS: GPA0 con=%#x dat=%#x GPA2 con=%#x dat=%#x (read only)\n",
++	    b1_keys_read(B1_GPA0_CON), b1_keys_read(B1_GPA0_DAT),
++	    b1_keys_read(B1_GPA2_CON), b1_keys_read(B1_GPA2_DAT));
++	if (kernel_thread_start(b1_keys_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	} else {
++		printf("BEYOND1LTE KEYS: thread start failed\n");
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_BEYOND1LTE */
+diff --git a/bsd/dev/herolte_battery.c b/bsd/dev/herolte_battery.c
+index d79cff5..a520ba9 100644
+--- a/bsd/dev/herolte_battery.c
++++ b/bsd/dev/herolte_battery.c
+@@ -334,6 +334,10 @@ herolte_fg_init(void)
+ {
+ 	int enabled = 1;
+ 	PE_parse_boot_argn("herofg", &enabled, sizeof(enabled));
++#if defined(ARM64_BOARD_CONFIG_BEYOND1LTE)
++	/* Exynos 9820 / S2MPS19: the S7's HSI2C and pins are elsewhere. Static battery. */
++	enabled = 0;
++#endif
+ 	if (!enabled) {
+ 		return -1;
+ 	}
+diff --git a/bsd/dev/herolte_gpu.c b/bsd/dev/herolte_gpu.c
+index 9656621..db536a0 100644
+--- a/bsd/dev/herolte_gpu.c
++++ b/bsd/dev/herolte_gpu.c
+@@ -1588,6 +1588,13 @@ static uint64_t hgu_used[HGU_CHUNKS / 64];
+ static bool
+ hg_bringup(void)
+ {
++#if defined(ARM64_BOARD_CONFIG_BEYOND1LTE)
++	/* Galaxy S10: Mali-G76, not the S7's T880, and its PMU/G3D are elsewhere: never touch them. */
++	if (hg_up_state == 0) {
++		printf("HEROLTE GPU: no GPU driver on BEYOND1LTE\n");
++		hg_up_state = -1;
++	}
++#endif
+ 	if (hg_up_state != 0) {
+ 		return hg_up_state == 1;
+ 	}
+@@ -4031,7 +4038,11 @@ notefe_zc_test_thread(__unused void *arg, __unused wait_result_t wr)
+  * ALPHA0 = level, ALPHA1 = 0, PD_FUNC_LEGACY), not the copy's blend. Boot-arg notefe_zc=0: the GPU copy as before.
+  */
+ static vm_offset_t zc_vgr, zc_decon, zc_g1;
++#if defined(ARM64_BOARD_CONFIG_BEYOND1LTE)
++static int zc_state = -1;               /* Galaxy S10: the S7's DECON/VGR0 zero copy never set up */
++#else
+ static int zc_state;                    /* 0 not set up, 1 VGR0 ready, -1 off */
++#endif
+ static bool zc_on_window;               /* window 0 on VGR0 */
+ static uint32_t zc_win0;                /* window 0 as S-Boot left it (G1) */
+ static uint32_t zc_bpr, zc_w, zc_h, zc_alpha_level = 256;
+diff --git a/bsd/dev/herolte_ufs.c b/bsd/dev/herolte_ufs.c
+index a591abc..5acf8f3 100644
+--- a/bsd/dev/herolte_ufs.c
++++ b/bsd/dev/herolte_ufs.c
+@@ -11,6 +11,18 @@
+  *  - the vendor HCI_UTRL_NEXUS_TYPE bit of the slot marks a SCSI command;
+  *  - PRDT entries describe at most 4 KiB (PRDT_SET_SIZE(12)).
+  *
++ * Exynos 9820 (Galaxy S10, BEYOND1LTE), from its Samsung kernel
++ * (ufs-exynos.c, ufshcd.c, exynos9820.dts ufs@13D60000):
++ *  - the vendor HCI block is at +0x1100, not +0x100 (ADT "vs-offset");
++ *  - the UTRD's PRDT length is entries * 16 + 16 bytes (CONFIG_SOC_EXYNOS9820)
++ *    (ADT "prdt-len-extra");
++ *  - with the FMP inline-crypto engine each PRDT entry takes 128 bytes
++ *    (struct fmp_table_setting), plain 16 otherwise (ADT "prdt-stride").
++ *    Which one the host uses after S-Boot is checked at start: a multi-entry
++ *    read of LBA 0-7 must equal eight one-entry reads (ufs_detect_prdt).
++ *    Every PRDT byte a wrong guess could make the host read describes a
++ *    scratch page of ours, so a wrong guess cannot DMA anywhere else.
++ *
+  * Boot-arg ufsprobe=1 only reads: it prints host registers and the GPT of
+  * LUN 0. rd=ufsroot0 exposes the GPT partition ufsroot= (default
+  * "USERDATA") as ufsroot0; writes need ufsrw=1 and stay inside it.
+@@ -36,6 +48,7 @@
+ #include <pexpert/device_tree.h>
+ #include <libkern/libkern.h>
+ #include <machine/atomic.h>
++#include <kern/kalloc.h>
+ 
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ /* osfmk/arm/machine_routines.h, not exported to the BSD layer */
+@@ -57,11 +70,12 @@ extern int hz;
+ #define REG_UTRLCLR     0x5c
+ #define REG_UTRLRSR     0x60
+ #define REG_VER         0x08
+-/* Exynos vendor HCI registers, 0x100 above the standard block. */
+-#define VS_TXPRDT_ENTRY_SIZE    0x100
+-#define VS_RXPRDT_ENTRY_SIZE    0x104
+-#define VS_UTRL_NEXUS_TYPE      0x140
+-#define HEROLTE_UFS_MAP         0x300
++/* Exynos vendor HCI registers: 0x100 above the standard block on the 8890, 0x1100 on the 9820 (su.vs). */
++#define VS_TXPRDT_ENTRY_SIZE    (su.vs + 0x00)
++#define VS_RXPRDT_ENTRY_SIZE    (su.vs + 0x04)
++#define VS_UTRL_NEXUS_TYPE      (su.vs + 0x40)
++#define HEROLTE_UFS_MAP         (su.vs + 0x200)
++#define PRDT_STRIDE_MAX         128u            /* struct fmp_table_setting */
+ 
+ #define HCS_DP          (1u << 0)
+ #define HCS_UTRLRDY     (1u << 1)
+@@ -82,22 +96,29 @@ struct utrd {
+ 	uint32_t prdt;          /* [31:16] PRDT offset, [15:0] PRDT length, BYTES */
+ };
+ 
++struct prdt_entry {
++	uint32_t addr_lo, addr_hi, rsvd, dbc;
++};
++
+ struct ucd {
+ 	uint8_t cmd[512];
+ 	uint8_t resp[512];
+-	struct {
+-		uint32_t addr_lo, addr_hi, rsvd, dbc;
+-	} prdt[PRDT_MAX];
++	uint8_t prdt[PRDT_MAX * PRDT_STRIDE_MAX];      /* entries su.prdt_stride bytes apart */
+ };
+ 
+ /* Layout of the contiguous DMA allocation. */
+ #define DMA_UTRL        0x0000                  /* 1 KiB aligned */
+-#define DMA_UCD         0x1000                  /* 128 byte aligned, 5 KiB */
+-#define DMA_BOUNCE      0x4000
++#define DMA_UCD         0x1000                  /* 128 byte aligned, 33 KiB */
++#define DMA_TRASH       0xa000                  /* 4 KiB: where a wrong PRDT guess would DMA */
++#define DMA_BOUNCE      0x10000
+ #define DMA_SIZE        (DMA_BOUNCE + BOUNCE_SIZE)
++_Static_assert(DMA_UCD + sizeof(struct ucd) <= DMA_TRASH, "UCD overlaps the scratch page");
+ 
+ static struct {
+ 	vm_offset_t regs;
++	uint32_t vs;                            /* vendor HCI offset: ADT vs-offset, 0x100 default */
++	uint32_t prdt_stride;                   /* bytes between PRDT entries: 16, or 128 with FMP */
++	uint32_t prdt_extra;                    /* added to the PRDT length (16 on the 9820) */
+ 	vm_offset_t dma;                        /* kernel VA of the DMA allocation */
+ 	uint64_t dma_pa;
+ 	uint8_t lun;
+@@ -171,28 +192,41 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+ 	utrd->ucdba = (uint32_t)ucd_pa;
+ 	utrd->ucdbau = (uint32_t)(ucd_pa >> 32);
+ 	utrd->resp = 512u << 16 | 512u;
++	uint32_t prdt_bytes = 0;
+ 	if (len) {
+-		uint32_t n = 0;
++		uint32_t n = 0, stride = su.prdt_stride;
++		uint32_t used = ((len + PRDT_CHUNK - 1) / PRDT_CHUNK) * PRDT_STRIDE_MAX;
++		/* Every 16 bytes the host could read as an entry first point at the scratch page. */
++		uint64_t trash_pa = su.dma_pa + DMA_TRASH;
++		for (uint32_t off = 0; off < MIN(used + PRDT_STRIDE_MAX, (uint32_t)sizeof(ucd->prdt)); off += sizeof(struct prdt_entry)) {
++			struct prdt_entry *e = (struct prdt_entry *)&ucd->prdt[off];
++			e->addr_lo = (uint32_t)trash_pa;
++			e->addr_hi = (uint32_t)(trash_pa >> 32);
++			e->dbc = PRDT_CHUNK - 1;
++		}
+ 		for (uint32_t done = 0; done < len; done += PRDT_CHUNK, n++) {
+ 			uint32_t chunk = MIN(PRDT_CHUNK, len - done);
+-			ucd->prdt[n].addr_lo = (uint32_t)(bounce_pa + done);
+-			ucd->prdt[n].addr_hi = (uint32_t)((bounce_pa + done) >> 32);
+-			ucd->prdt[n].dbc = chunk - 1;
++			struct prdt_entry *e = (struct prdt_entry *)&ucd->prdt[n * stride];
++			bzero(e, stride);               /* FMP fields (des4-31) zero: no inline crypto */
++			e->addr_lo = (uint32_t)(bounce_pa + done);
++			e->addr_hi = (uint32_t)((bounce_pa + done) >> 32);
++			e->dbc = chunk - 1;
+ 		}
+-		utrd->prdt = 1024u << 16 | (n * (uint32_t)sizeof(ucd->prdt[0]));
++		prdt_bytes = MIN(used + PRDT_STRIDE_MAX, (uint32_t)sizeof(ucd->prdt));
++		utrd->prdt = 1024u << 16 | (n * (uint32_t)sizeof(struct prdt_entry) + su.prdt_extra);
+ 	}
++	uint32_t ucd_bytes = 1024u + prdt_bytes;
+ 
+ 	if (su.cache) {
+ 		dma_clean(DMA_UTRL, sizeof(*utrd));
+ 		dma_clean(DMA_UCD, 16 + cdb_len);
+ 		dma_sync(DMA_UCD + offsetof(struct ucd, resp), sizeof(ucd->resp));
+ 		if (len) {
+-			dma_clean(DMA_UCD + offsetof(struct ucd, prdt),
+-			    utrd->prdt & 0xffff);
++			dma_clean(DMA_UCD + offsetof(struct ucd, prdt), prdt_bytes);
+ 		}
+ 	} else {
+ 		dma_sync(DMA_UTRL, sizeof(*utrd));
+-		dma_sync(DMA_UCD, sizeof(*ucd));
++		dma_sync(DMA_UCD, ucd_bytes);
+ 	}
+ 	if (len) {
+ 		if (su.cache && write) {
+@@ -241,7 +275,7 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+ 	if (su.cache) {
+ 		dma_sync(DMA_UCD + offsetof(struct ucd, resp), sizeof(ucd->resp));
+ 	} else {
+-		dma_sync(DMA_UCD, sizeof(*ucd));
++		dma_sync(DMA_UCD, ucd_bytes);
+ 	}
+ 	if (len && !(su.cache && write)) {
+ 		dma_sync(DMA_BOUNCE, len);
+@@ -343,7 +377,18 @@ ufs_find_partition(const char *want)
+ 			name[c] = (char)ch;
+ 		}
+ 		name[c] = 0;
+-		if (strcmp(name, want) != 0) {
++		/* Galaxy S7 names its partitions in capitals (USERDATA), the S10 in lower case (userdata). */
++		bool same = true;
++		for (unsigned k = 0; same; k++) {
++			char x = name[k], y = want[k];
++			x = (x >= 'A' && x <= 'Z') ? (char)(x + 32) : x;
++			y = (y >= 'A' && y <= 'Z') ? (char)(y + 32) : y;
++			same = (x == y);
++			if (!x || !y) {
++				break;
++			}
++		}
++		if (!same) {
+ 			continue;
+ 		}
+ 		uint64_t first, last;
+@@ -383,6 +428,98 @@ ufs_wake_device(void)
+ 	return error;
+ }
+ 
++/* Vendor offset and PRDT format from the /herolte-ufs node (S7 defaults when absent). */
++static void
++ufs_read_layout(DTEntry node)
++{
++	uint32_t const *v = NULL;
++	unsigned int sz = 0;
++	su.vs = 0x100;
++	su.prdt_stride = sizeof(struct prdt_entry);
++	su.prdt_extra = 0;
++	if (SecureDTGetProperty(node, "vs-offset", (void const **)&v, &sz) == kSuccess && sz >= 4) {
++		su.vs = *v;
++	}
++	if (SecureDTGetProperty(node, "prdt-stride", (void const **)&v, &sz) == kSuccess && sz >= 4 &&
++	    (*v == 16 || *v == 128)) {
++		su.prdt_stride = *v;
++	}
++	if (SecureDTGetProperty(node, "prdt-len-extra", (void const **)&v, &sz) == kSuccess && sz >= 4 && *v <= 128) {
++		su.prdt_extra = *v;
++	}
++	uint32_t arg;
++	if (PE_parse_boot_argn("ufsprdt", &arg, sizeof(arg)) && (arg == 16 || arg == 128)) {
++		su.prdt_stride = arg;
++	}
++	if (PE_parse_boot_argn("ufsprdtx", &arg, sizeof(arg)) && arg <= 128) {
++		su.prdt_extra = arg;
++	}
++	printf("HEROLTE UFS: vendor HCI at +%#x, PRDT %u bytes apart, length +%u\n",
++	    su.vs, su.prdt_stride, su.prdt_extra);
++}
++
++static int ufs_read_blocks(uint64_t lba, uint32_t count);
++
++/*
++ * Exynos 9820: whether the host reads 16- or 128-byte PRDT entries depends on
++ * how FMP was left. LBA 0-7 of LUN 0 (protective MBR, GPT header, entries)
++ * read with eight entries must equal the same blocks read one entry at a time
++ * (one entry is at offset 0 either way). Tries the configured format first,
++ * then the others. Boot-arg ufsprdt_detect=0 skips it. Called with the lock held.
++ */
++static int
++ufs_detect_prdt(void)
++{
++	static const uint32_t formats[][2] = { {128, 16}, {16, 16}, {16, 0}, {128, 0} };
++	const uint32_t nblk = 8, bytes = nblk * UFS_BLOCK;
++	uint32_t detect = 1;
++	PE_parse_boot_argn("ufsprdt_detect", &detect, sizeof(detect));
++	if (!detect) {
++		return 0;
++	}
++	uint8_t *ref = (uint8_t *)kalloc_data(bytes, Z_WAITOK);
++	if (ref == NULL) {
++		return ENOMEM;
++	}
++	const uint8_t *b = (const uint8_t *)(su.dma + DMA_BOUNCE);
++	int error = 0;
++	for (uint32_t i = 0; i < nblk && !error; i++) {
++		error = ufs_read_blocks(i, 1);
++		if (!error) {
++			memcpy(ref + i * UFS_BLOCK, b, UFS_BLOCK);
++		}
++	}
++	if (error || memcmp(ref + UFS_BLOCK, "EFI PART", 8) != 0) {
++		printf("HEROLTE UFS: PRDT check: one-block reads failed (%d)\n", error);
++		kfree_data(ref, bytes);
++		return error ? error : ENXIO;
++	}
++	uint32_t first_stride = su.prdt_stride, first_extra = su.prdt_extra;
++	for (int k = -1; k < (int)(sizeof(formats) / sizeof(formats[0])); k++) {
++		if (k >= 0) {
++			if (formats[k][0] == first_stride && formats[k][1] == first_extra) {
++				continue;
++			}
++			su.prdt_stride = formats[k][0];
++			su.prdt_extra = formats[k][1];
++		}
++		memset((void *)(su.dma + DMA_BOUNCE), 0xa5, bytes);
++		error = ufs_read_blocks(0, nblk);
++		bool same = !error && memcmp(ref, b, bytes) == 0;
++		printf("HEROLTE UFS: PRDT check: %u bytes apart, length +%u: %s (%d)\n",
++		    su.prdt_stride, su.prdt_extra, same ? "good" : "wrong", error);
++		if (same) {
++			kfree_data(ref, bytes);
++			return 0;
++		}
++	}
++	su.prdt_stride = first_stride;
++	su.prdt_extra = first_extra;
++	kfree_data(ref, bytes);
++	printf("HEROLTE UFS: PRDT check: no format works for multi-block reads\n");
++	return EIO;
++}
++
+ static int
+ ufs_take_over_host(void)
+ {
+@@ -748,7 +885,11 @@ herolte_ufs_init(void)
+ 	DTEntry node;
+ 	uintptr_t const *reg = NULL;
+ 	unsigned int size = 0;
++#if defined(ARM64_BOARD_CONFIG_BEYOND1LTE)
++	char want[64] = "userdata";
++#else
+ 	char want[64] = "USERDATA";
++#endif
+ 	int error;
+ 
+ 	if (SecureDTLookupEntry(NULL, "/herolte-ufs", &node) != kSuccess ||
+@@ -766,6 +907,7 @@ herolte_ufs_init(void)
+ 	su.cache = (cache == 1);
+ 	su.wait = (wait == 1);
+ 
++	ufs_read_layout(node);
+ 	su.regs = ml_io_map(reg[0], MAX(reg[1], (uintptr_t)HEROLTE_UFS_MAP));
+ 	if (kmem_alloc_contig(kernel_map, &su.dma, DMA_SIZE, PAGE_MASK, 0, 0,
+ 	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+@@ -791,6 +933,9 @@ herolte_ufs_init(void)
+ 		for (int i = 0; i < 3 && (error = ufs_scsi(tur, sizeof(tur), 0, false)); i++) {
+ 		}
+ 	}
++	if (!error) {
++		error = ufs_detect_prdt();
++	}
+ 	if (!error) {
+ 		error = ufs_find_partition(want);
+ 	}
+@@ -837,6 +982,7 @@ herolte_ufs_probe(void)
+ 		return;
+ 	}
+ 	if (!su.regs) {
++		ufs_read_layout(node);
+ 		su.regs = ml_io_map(reg[0], MAX(reg[1], (uintptr_t)HEROLTE_UFS_MAP));
+ 	}
+ 	printf("HEROLTE UFS: probe: cap 0x%x ver 0x%x hcs 0x%x hce 0x%x is 0x%x utrlba 0x%x:%x dbr 0x%x rsr 0x%x\n",
+@@ -867,6 +1013,7 @@ herolte_ufs_probe(void)
+ 			printf("HEROLTE UFS: probe: lun %u TEST UNIT READY %d\n", lun, e);
+ 		}
+ 		su.lun = 0;
++		(void)ufs_detect_prdt();
+ 	}
+ 	const uint8_t *b = (const uint8_t *)(su.dma + DMA_BOUNCE);
+ 	if (!error) {
+diff --git a/config/MASTER.arm64.beyond1lte b/config/MASTER.arm64.beyond1lte
+new file mode 100644
+index 0000000..8c23d69
+--- /dev/null
++++ b/config/MASTER.arm64.beyond1lte
+@@ -0,0 +1,119 @@
++#
++# beyond1lte (SM-G973F, Exynos 9820): the herolte configuration, copied for the
++# BEYOND1LTE machine config. herolte notes follow.
++# herolte (SM-G930F, Exynos 8890): the a5xelte configuration, copied for the
++# HEROLTE machine config. a5xelte notes follow.
++# a5xelte (SM-A510F, Exynos7580): donor configuration plus the open-source
++# arm64 assembly and pmap (nos_arm_asm, nos_arm_pmap). Apple's own SoC configs
++# link those from the KDK's closed lib<SOC>.os.<CONFIG>.a instead, which is
++# arm64e and Apple-silicon specific. kperf/kpc stay (xnu does not build without
++# kperf); osfmk/arm64/kpc.c is a stub with no hardware counters.
++#
++#
++# Mach Operating System
++# Copyright (c) 1986 Carnegie-Mellon University
++# Copyright 2001-2018 Apple Inc.
++#
++# All rights reserved.  The CMU software License Agreement
++# specifies the terms and conditions for use and redistribution.
++#  
++######################################################################
++#
++#  Master Apple configuration file (see the master machine independent
++#  configuration file for a description of the file format).
++#
++######################################################################
++#  
++#  Standard Apple OS Configurations:
++#  -------- ----- -- ---------------
++#
++#  KERNEL_BASE =    [ arm64 config_pmap_ppl medium msgb_large config_requires_u32_munging config_delay_idle_sleep config_proc_udata_storage config_uexc config_darkboot nos_arm_asm nos_arm_pmap ]
++#  KERNEL_RELEASE = [ KERNEL_BASE ]
++#  KERNEL_DEV =     [ KERNEL_BASE development mach_assert config_xnupost proc_ref_debug config_proc_resource_limits ]
++#  KERNEL_DEBUG =   [ KERNEL_BASE debug mach_assert config_xnupost config_waitq_stats config_workloop_debug config_proc_resource_limits ]
++#  BSD_BASE =       [ mach_bsd sysv_sem sysv_msg sysv_shm config_netboot config_imageboot psynch config_proc_uuid_policy config_coredump pgo config_personas ]
++#  BSD_RELEASE =    [ BSD_BASE ]
++#  BSD_DEV =        [ BSD_BASE config_vnguard ]
++#  BSD_DEBUG =      [ BSD_BASE config_vnguard ]
++#  FILESYS_BASE =   [ devfs fdesc fifo mockfs sweet_hfs fs_compression config_protect config_mnt_rootsnap config_rosv_startup config_mount_vm config_mount_prebootrecovery config_basesystemroot config_fse quota namedstreams config_imgsrc_access config_triggers config_searchfs config_volfs config_appledouble nullfs bindfs config_mnt_suid config_firmlinks config_dataless_files config_union_mounts config_file_leases ]
++#  FILESYS_RELEASE= [ FILESYS_BASE ]
++#  FILESYS_DEV =    [ FILESYS_BASE config_iocount_trace ]
++#  FILESYS_DEBUG =  [ FILESYS_BASE config_iocount_trace ]
++#  NFS =            [ nfsserver ]
++#  SKYWALK_BASE =   [ skywalk config_nexus_user_pipe config_nexus_kernel_pipe config_nexus_monitor config_nexus_flowswitch config_nexus_netif ]
++#  SKYWALK_RELEASE = [ SKYWALK_BASE ]
++#  SKYWALK_DEV =    [ SKYWALK_BASE ]
++#  SKYWALK_DEBUG =  [ SKYWALK_BASE ]
++#  NETWORKING =     [ inet bpfilter dummynet traffic_mgt sendfile ah_all_crypto bond vlan gif stf ifnet_input_chk config_mbuf_jumbo if_bridge MULTIPATH if_fake remote_vif ]
++#  NETWORKING_RELEASE = [ NETWORKING ]
++#  NETWORKING_DEV = [ NETWORKING_RELEASE packet_mangler if_headless ]
++#  NETWORKING_DEBUG = [ NETWORKING_DEV ]
++#  VPN =            [ ipsec flow_divert necp content_filter ]
++#  PF =             [ pf pflog ]
++#  MULTIPATH =      [ multipath mptcp ]
++#if SOC_CONFIG_t8020 || SOC_IS_VIRTUALIZED
++#  HIBERNATION =    [ ]
++#else /*!(SOC_CONFIG_t8020 || SOC_IS_VIRTUALIZED)*/
++#  HIBERNATION =    [ ]
++#endif /*SOC_CONFIG_t8020 || SOC_IS_VIRTUALIZED*/
++#  IOKIT_BASE =     [ iokit iokitcpp no_kernel_hid config_sleep iokitstats HIBERNATION ]
++#  IOKIT_RELEASE =  [ IOKIT_BASE ]
++#  IOKIT_DEV =      [ IOKIT_BASE iotracking ]
++#  IOKIT_DEBUG =    [ IOKIT_BASE iotracking ]
++#  LIBKERN_BASE =   [ libkerncpp config_blocks config_kec_fips crypto_sha2 config_img4 ]
++#  LIBKERN_RELEASE =[ LIBKERN_BASE zlib ]
++#  LIBKERN_DEV =    [ LIBKERN_BASE zlib iotracking ]
++#  LIBKERN_DEBUG =  [ LIBKERN_BASE zlib iotracking ]
++#  PERF_DBG_BASE =  [ config_dtrace mach_kdp config_serial_kdp kdp_interactive_debugging config_kdp_coredump_encryption config_pervasive_energy PERFMON_BASE kperf kpc ]
++#  PERF_DBG_RELEASE=[ PERF_DBG_BASE ist_kdebug ]
++#  PERF_DBG_DEV =   [ PERF_DBG_BASE lock_stats zleaks alternate_debugger sched_hygiene_debug config_debug_syscall_rejection config_iotrace ]
++#  PERF_DBG_DEBUG = [ PERF_DBG_BASE lock_stats zleaks alternate_debugger sched_hygiene_debug config_debug_syscall_rejection config_iotrace ]
++#if SOC_IS_VIRTUALIZED
++#  PARAVIRT_BASE =  [ config_pv_ticket ]
++#else
++#  PARAVIRT_BASE =  [ ]
++#endif /*SOC_IS_VIRTUALIZED*/
++#  MACH_BASE =      [ mach config_ecc_logging vc_progress_white importance_inheritance config_atm config_coalitions config_iosched config_sysdiagnose config_telemetry config_mach_bridge_recv_time config_quiesce_counter config_arm_pfz config_user_notification phys_write_acct config_service_port_info config_voucher_deprecated PARAVIRT_BASE config_ledger_interval_max ]
++#  MACH_RELEASE =   [ MACH_BASE ]
++#  MACH_DEV =       [ MACH_BASE config_io_accounting importance_trace ]
++#  MACH_DEBUG =     [ MACH_BASE config_io_accounting importance_trace importance_debug ]
++#  SCHED_BASE =     [ config_sched_traditional config_sched_multiq config_sched_deferred_ast config_clutch config_sched_sfi config_sched_auto_join config_preadopt_tg ]
++#  SCHED_RELEASE =  [ SCHED_BASE ]
++#  SCHED_DEV =      [ SCHED_BASE ]
++#  SCHED_DEBUG =    [ SCHED_BASE config_sched_grrr config_sched_proto ]
++#  VM_BASE =        [ vm_pressure_events memorystatus config_code_decryption encrypted_swap config_deferred_reclaim ]
++#  VM_RELEASE =     [ VM_BASE ]
++#  VM_DEV =         [ VM_BASE dynamic_codesigning pgzalloc ]
++#  VM_DEBUG =       [ VM_BASE dynamic_codesigning pgzalloc ]
++#  VM_KASAN =       [ VM_BASE dynamic_codesigning config_kasan config_ubsan config_kcov config_ksancov kernel_tbi ]
++#  SECURITY =       [ config_macf config_audit kernel_integrity config_csr config_csr_from_dt config_setuid config_kas_info config_secure_bsd_root config_arcade config_supplemental_signatures second_static_trust_cache reslide_shared_cache ]
++#  BASE =           [ PF VPN SECURITY NFS ]
++#  RELEASE =        [ BASE KERNEL_RELEASE BSD_RELEASE FILESYS_RELEASE SKYWALK_RELEASE NETWORKING_RELEASE IOKIT_RELEASE LIBKERN_RELEASE    PERF_DBG_RELEASE MACH_RELEASE SCHED_RELEASE VM_RELEASE ]
++#  DEVELOPMENT =    [ BASE KERNEL_DEV     BSD_DEV     FILESYS_DEV     SKYWALK_DEV     NETWORKING_DEV     IOKIT_DEV     LIBKERN_DEV        PERF_DBG_DEV     MACH_DEV     SCHED_DEV     VM_DEV     ]
++#  DEBUG =          [ BASE KERNEL_DEBUG   BSD_DEBUG   FILESYS_DEBUG   SKYWALK_DEBUG   NETWORKING_DEBUG   IOKIT_DEBUG   LIBKERN_DEBUG      PERF_DBG_DEBUG   MACH_DEBUG   SCHED_DEBUG   VM_DEBUG   ]
++#  KASAN =          [ BASE KERNEL_DEV     BSD_DEV     FILESYS_DEV     SKYWALK_DEV     NETWORKING_DEV     IOKIT_DEV     LIBKERN_DEV        PERF_DBG_DEV     MACH_DEV     SCHED_DEV     VM_KASAN   ]
++#
++######################################################################
++#
++machine		"arm64"						# <arm64>
++
++makeoptions	OSFMK_MACHINE = "arm64"				# <mach>
++
++options		COUNT_SYSCALLS		# count bsd system calls 	# <countcalls>
++options     TRASH_VFP_ON_SAVE   # <debug,trash_vfp>
++options		ALTERNATE_DEBUGGER	# <alternate_debugger>
++
++options   CONFIG_VNODES=1024		# <xsmall>
++
++options   CONFIG_FREEZE_SUSPENDED_MIN=4		# <xsmall>
++
++options	  CONFIG_MACH_APPROXIMATE_TIME
++
++options   CONFIG_KERNEL_INTEGRITY		# <kernel_integrity>
++
++options CONFIG_MACF_LAZY_VNODE_LABELS   # Turn on labels, don't preallocate
++
++options CONFIG_HYPERVISOR_PUBLIC   # unrestricted entitlement for hypervisor
++
++options   CONFIG_RESLIDE_SHARED_CACHE		# <reslide_shared_cache>
++options   CONFIG_KERNEL_TBI		# <kernel_tbi>
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 2640ac4..40dce37 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -495,7 +495,13 @@ AppleCLCD::start(IOService *provider)
+ #if defined(ARM64_BOARD_CONFIG_HEROLTE)
+ 		int no_sync = 0;
+ 		PE_parse_boot_argn("sweetfb_nosync", &no_sync, sizeof(no_sync));
++#if defined(ARM64_BOARD_CONFIG_BEYOND1LTE)
++		/* Exynos 9820 DECON_F (0x19030000): its line counter is not at the 8890's +0x8c; timer vsync only. */
++		(void)no_sync;
++		fDecon = 0;
++#else
+ 		fDecon = no_sync ? 0 : ml_io_map(0x13960000u, 0x1000);
++#endif
+ #endif
+ 	}
+ #if defined(ARM64_BOARD_CONFIG_HEROLTE)
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index 10449ab..d7a38ae 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -772,9 +772,25 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 	}
+ 
+ #if defined(ARM64_BOARD_CONFIG_A5XELTE)
++#if defined(ARM64_BOARD_CONFIG_BEYOND1LTE)
++	/*
++	 * Galaxy S10 (Exynos 9820): the S7's keys, sec_ts touch and Mali-T880
++	 * drivers poke Exynos 8890 addresses (ALIVE 0x10580000, PMU 0x105c0000,
++	 * HSI2C, G3D), which are other blocks or unclocked on the 9820: an
++	 * access there can hang the bus. Boot first, drivers later (keys:
++	 * bsd/dev/beyond1lte_keys.c, boot-arg b1keys=0 turns them off).
++	 */
++	{
++		extern void beyond1lte_keys_init(void);
++		beyond1lte_keys_init();
++	}
++#else
+ 	/* GPIO keys: Exynos 7580 or, on HEROLTE, the Exynos 8890 ALIVE pins. */
+ 	a5xelte_keys_init();
+-#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++#endif
++#if defined(ARM64_BOARD_CONFIG_BEYOND1LTE)
++	/* No touch or GPU driver for the Exynos 9820 yet. */
++#elif defined(ARM64_BOARD_CONFIG_HEROLTE)
+ 	/* sec_ts on the Exynos 8890 HSI2C (bsd/dev/herolte_touch.c). */
+ 	extern void herolte_touch_probe(void);
+ 	herolte_touch_probe();
+diff --git a/libkern/conf/Makefile.template b/libkern/conf/Makefile.template
+index f91d537..3401605 100644
+--- a/libkern/conf/Makefile.template
++++ b/libkern/conf/Makefile.template
+@@ -19,7 +19,7 @@ include $(MakeInc_def)
+ CFLAGS+= -include meta_features.h -DLIBKERN_KERNEL_PRIVATE -DOSALLOCDEBUG=1
+ SFLAGS+= -include meta_features.h
+ 
+-ifneq ($(filter $(CURRENT_MACHINE_CONFIG),SWEET A5XELTE HEROLTE),)
++ifneq ($(filter $(CURRENT_MACHINE_CONFIG),SWEET A5XELTE HEROLTE BEYOND1LTE),)
+ SWEET_AES_ROOT = $(SRCROOT)/libkern/crypto/sweet_bearssl
+ SWEET_AES_INC = -I$(SWEET_AES_ROOT)/inc -I$(SWEET_AES_ROOT)/src
+ sweet_aes.o_INCFLAGS = $(SWEET_AES_INC)
+diff --git a/makedefs/MakeInc.def b/makedefs/MakeInc.def
+index 6d0b107..eba8643 100644
+--- a/makedefs/MakeInc.def
++++ b/makedefs/MakeInc.def
+@@ -29,7 +29,7 @@ SUPPORTED_ARM64_MACHINE_CONFIGS = NONE
+ else ifneq ($(findstring _host,$(RC_ProjectName)),)
+ SUPPORTED_ARM64_MACHINE_CONFIGS = NONE
+ else
+-SUPPORTED_ARM64_MACHINE_CONFIGS = BCM2837 T6000 T8101 T8103 VMAPPLE SWEET A5XELTE HEROLTE
++SUPPORTED_ARM64_MACHINE_CONFIGS = BCM2837 T6000 T8101 T8103 VMAPPLE SWEET A5XELTE HEROLTE BEYOND1LTE
+ 
+ endif
+ 
+@@ -65,6 +65,9 @@ MACHINE_FLAGS_ARM64_SWEET = -DARM64_BOARD_CONFIG_SWEET                -march=arm
+ MACHINE_FLAGS_ARM64_A5XELTE = -DARM64_BOARD_CONFIG_A5XELTE            -mcpu=cortex-a53 -march=armv8-a+crypto
+ # Galaxy S7 (Exynos 8890) boots on a Cortex-A53 and reuses the A5XELTE port.
+ MACHINE_FLAGS_ARM64_HEROLTE = -DARM64_BOARD_CONFIG_A5XELTE -DARM64_BOARD_CONFIG_HEROLTE -mcpu=cortex-a53 -march=armv8-a+crypto
++# Galaxy S10 (SM-G973F, Exynos 9820) boots on a Cortex-A55 and reuses the HEROLTE port with its own
++# board constants (BEYOND1LTE). Same ISA baseline as the S7: one kernel binary runs on A55, A75 and M4.
++MACHINE_FLAGS_ARM64_BEYOND1LTE = -DARM64_BOARD_CONFIG_A5XELTE -DARM64_BOARD_CONFIG_HEROLTE -DARM64_BOARD_CONFIG_BEYOND1LTE -mcpu=cortex-a53 -march=armv8-a+crypto
+ 
+ 
+ #
+@@ -264,7 +267,7 @@ ifeq ($(ARCH_STRING_FOR_CURRENT_MACHINE_CONFIG),)
+ export ARCH_STRING_FOR_CURRENT_MACHINE_CONFIG := $(shell echo $(CURRENT_ARCH_CONFIG) | tr A-Z a-z)
+ ifneq ($(filter arm64,$(ARCH_STRING_FOR_CURRENT_MACHINE_CONFIG)),)
+ # These generic ARMv8 targets do not use Apple's arm64e pointer authentication.
+-ifeq ($(filter $(CURRENT_MACHINE_CONFIG),SWEET A5XELTE HEROLTE),)
++ifeq ($(filter $(CURRENT_MACHINE_CONFIG),SWEET A5XELTE HEROLTE BEYOND1LTE),)
+ export ARCH_STRING_FOR_CURRENT_MACHINE_CONFIG := arm64e
+ endif
+ endif
+@@ -343,7 +346,7 @@ endif
+ # Exynos7580 uses 4 KiB pages: TTBR1 has a 39-bit range. The macOS
+ # ARM_LARGE_MEMORY link address at -2 TiB is outside that range. Keep this
+ # board inside the existing compact kernel VA layout instead.
+-ifneq ($(filter $(CURRENT_MACHINE_CONFIG),A5XELTE HEROLTE),)
++ifneq ($(filter $(CURRENT_MACHINE_CONFIG),A5XELTE HEROLTE BEYOND1LTE),)
+ LARGE_MEMORY_DEFINE=-UARM_LARGE_MEMORY
+ ARM64_PLKSEG_ADDR  =0xfffffff004004000
+ ARM64_LINK_ADDR    =0xfffffff007004000
+diff --git a/pexpert/pexpert/arm64/A5XELTE.h b/pexpert/pexpert/arm64/A5XELTE.h
+index 8f9c8a2..43a1abe 100644
+--- a/pexpert/pexpert/arm64/A5XELTE.h
++++ b/pexpert/pexpert/arm64/A5XELTE.h
+@@ -10,7 +10,38 @@
+ #define SWEET                         1
+ 
+ /* Firmware scanout buffer and the earliest XNU marker (physical). */
+-#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++#if defined(ARM64_BOARD_CONFIG_BEYOND1LTE)
++/*
++ * Galaxy S10 SM-G973F (beyond1lte, Exynos 9820). Built on the HEROLTE port
++ * (HEROLTE is defined too); only the board constants differ. S-Boot leaves
++ * DECON_F (0x19030000) scanning out 0xca000000, 1440x3040 ARGB8888
++ * (uniLoader board-beyond1lte.c). 1440*3040*4 = 16.7 MiB: 9 x 2 MiB blocks.
++ * Boot CPU: Cortex-A55 cpu0. Samsung's exynos9820.dts gives the A55s and
++ * A75s MPIDR 0x0..0x5 and the Mongoose M4s 0x100/0x101; first bring-up
++ * runs on the boot CPU only (cpus=1).
++ */
++#define HEROLTE                       1
++#define BEYOND1LTE                    1
++#define SWEET_SMP_MAX_CPUS            8
++#define A5XELTE_FB_PA                 0xca000000
++#define A5XELTE_FB_WIDTH              1440
++#define A5XELTE_FB_HEIGHT             3040
++#define A5XELTE_FB_STRIDE             5760
++#define A5XELTE_FB_BLOCKS             9     /* 2 MiB VA=PA bootstrap blocks */
++#define A5XELTE_FB_TEXT_SCALE         3
++#define A5XELTE_FB_DOT_PITCH          458   /* iPhone X userland density */
++/* Loader log page 0x8ffff000 (free low-bank RAM; shim/beyond1lte). */
++#define A5XELTE_MARKER_PA             0x8ffff100
++#define A5XELTE_BOOT_MPIDR            0x0
++/* Exynos 9820 PMU (exynos9820.dts system-controller@15860000) and the
++ * Samsung reset-reason registers (sec_ext.h / sec_reboot.c). */
++#define BEYOND1LTE_PMU_PA             0x15860000
++#define BEYOND1LTE_PMU_INFORM2        0x0808
++#define BEYOND1LTE_PMU_INFORM3        0x080c
++#define BEYOND1LTE_PMU_SYSIP_DAT0     0x0810
++#define BEYOND1LTE_PMU_SWRESET        0x3a00    /* bit 1 triggers */
++#define BEYOND1LTE_DECON_F_PA         0x19030000
++#elif defined(ARM64_BOARD_CONFIG_HEROLTE)
+ /* Galaxy S7 SM-G930F: S-Boot leaves DECON_F scanning out this buffer. */
+ #define HEROLTE                       1
+ /* Logical 0..3: Cortex-A53 "Apollo" MPIDR 0x100..0x103 (boot cluster);

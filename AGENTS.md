@@ -1,3 +1,8 @@
+# Working on the BEYOND1LTE port (Galaxy S10 SM-G973F, Exynos 9820)
+
+- Read `BEYOND1LTE_PROGRESS.md` and `docs/beyond1lte-bringup.md` first; record device evidence in the former.
+- XNU trials may write only `boot` (`/dev/block/by-name/boot`, sda14 on the measured phone). Keep the stock `boot` and a TWRP backup of EFS (IMEI) off the phone; never write EFS, RECOVERY, vbmeta or the bootloader partitions. Writing `userdata` (sda34) erases Android: confirm with the user first. Never boot with `ufsrw=1` while Android data is still on `userdata`.
+
 # Working on the HEROLTE port (Galaxy S7 SM-G930F, Exynos 8890)
 
 - Read `HEROLTE_PROGRESS.md` and `docs/herolte-bringup.md` first; record new device evidence in the former. The A5XELTE files below are the reference implementation this port adapts.

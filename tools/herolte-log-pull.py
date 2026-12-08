@@ -8,12 +8,14 @@ The log is the last 4 MiB + 4 KiB of USERDATA: block 0 is the header
 The raw area is kept next to OUT as OUT.bin. Both may hold device
 identifiers and userland messages; keep them out of git.
 """
+import os
 import struct
 import subprocess
 import sys
 from pathlib import Path
 
-DEV = '/dev/block/platform/155a0000.ufs/by-name/USERDATA'
+# Galaxy S10 (beyond1lte): HERO_USERDATA=/dev/block/by-name/userdata
+DEV = os.environ.get('HERO_USERDATA', '/dev/block/platform/155a0000.ufs/by-name/USERDATA')
 BLOCK = 4096
 RING = 4 << 20
 

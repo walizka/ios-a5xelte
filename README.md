@@ -1,3 +1,16 @@
+# Galaxy S10 (SM-G973F, Exynos 9820): `beyond1lte` branch
+
+Experimental and **not yet tested on a device**. `MACHINE_CONFIG=BEYOND1LTE` reuses the S7
+port (patch `xnu/patches/0400-beyond1lte-board.patch`) with the S10's RAM window
+(0x900000000), framebuffer (0xca000000, 1440x3040), GIC, UFS (FMP PRDT), buttons and
+PSCI CPU_ON for all 8 cores. Goal for now: boot to the console and mount the root;
+no GPU, touch or Wi-Fi. Loader `shim/beyond1lte/`, ADT `tools/mkadt_beyond1lte.py`,
+BOOT image `tools/beyond1lte-pack-boot.py`. Steps (Polish):
+[docs/beyond1lte-bringup.md](docs/beyond1lte-bringup.md); status:
+[BEYOND1LTE_PROGRESS.md](BEYOND1LTE_PROGRESS.md). S10 hardware facts and SMP
+confirmation from [malthiscode/ios-b1lte](https://github.com/malthiscode/ios-b1lte).
+
+---
 # iOS 16 on the Samsung Galaxy S7 (SM-G930F, Exynos 8890) — `herolte` branch
 
 **Status, 2026-11-15:** Apple's XNU kernel boots on a flat Galaxy S7 and runs the
