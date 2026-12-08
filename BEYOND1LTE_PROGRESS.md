@@ -49,3 +49,25 @@ Brak: GPU (Mali-G76), dotyk sec_ts, Wi-Fi, bateria, dźwięk, modem.
 - Przegląd: na BEYOND1LTE nie startuje żaden sterownik S7 piszący do stałych
   adresów (Wi-Fi PCIe, DVFS/heropower, audio, wibracja, PMIC/APM, dotyk, GPU,
   ładowarka, DECON/VGR). `herolte_wifi_early` to tylko programowy `en0`.
+
+## 2026-12-08: pierwszy boot na S10 (SM-G973F, Evolution X 16, BL G973FXXSGHWC2)
+
+- Szablon nagłówka: `boot.img` z oficjalnego zipa Evolution X 16 11.11
+  (20260917), header v1, page 2048, kernel_addr 0x10008000, ramdisk 0x11000000,
+  tags 0x10000100, brak sekcji DTB (DTB w partycji `dtb`). Prawdziwy DTB ma RAM
+  0x80000000, 0x880000000, 0x900000000 (+2 GiB każdy); okno XNU nie jest w
+  reserved-memory. UFS w DTB: HCI 0x13d60000, vendor 0x13d61100, unipro
+  0x13d50000, ufsp 0x13d70000, phy 0x13d64000, `dma-coherent`.
+- Zapis tylko BOOT (heimdall, PIT id 15), potem RECOVERY = TWRP 3.7.0_9-1 na
+  prośbę użytkownika. vbmeta ma VERIFICATION_DISABLED, S-Boot: "orange",
+  `Starting kernel...` z naszym obrazem (kernel size 0x1024800).
+- **XNU przechodzi cały start na telefonie** i kończy się panikiem:
+  `IOFindBSDRoot: HEROLTE UFS root ufsroot0 unavailable: 5` (EIO z
+  `herolte_ufs_init`), czyli UFS nie wstał. Linie konsoli nad panikiem są
+  zakryte, a herolog nie zapisał się (log startuje dopiero po udanym init UFS).
+- Log S-Boota (`/proc/last_kmsg` w TWRP) pokazuje tylko ręczne restarty
+  (reset reason M, klawisze), żadnego watchdoga ani samoczynnego resetu.
+- W TWRP partycje są w `/dev/block/platform/13d60000.ufs/by-name/` (brak
+  `/dev/block/by-name`). Brak `/dev/mem`.
+- Następny krok: patch 0401 wkłada ostatnie komunikaty UFS i rejestry hosta do
+  treści paniki.

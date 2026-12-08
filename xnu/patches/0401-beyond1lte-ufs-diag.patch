@@ -1,0 +1,341 @@
+BEYOND1LTE: keep the last UFS messages and print them in the root panic.
+
+On the S10 the panic screen hides the console lines above it, and the
+persistent log needs a working UFS, so a failed UFS bring-up left no
+trace. The ring holds ~600 bytes, oldest dropped first; init failures
+also record the host registers.
+
+diff --git a/bsd/dev/herolte_ufs.c b/bsd/dev/herolte_ufs.c
+index 5acf8f3..4fcf53c 100644
+--- a/bsd/dev/herolte_ufs.c
++++ b/bsd/dev/herolte_ufs.c
+@@ -49,6 +49,7 @@
+ #include <libkern/libkern.h>
+ #include <machine/atomic.h>
+ #include <kern/kalloc.h>
++#include <stdarg.h>
+ 
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ /* osfmk/arm/machine_routines.h, not exported to the BSD layer */
+@@ -59,6 +60,63 @@ extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
+ extern void thread_deallocate(thread_t);
+ extern int hz;
+ 
++/*
++ * BEYOND1LTE bring-up: the last UFS messages, kept for the root panic string
++ * (the panic screen hides the console lines above it, and herolog needs a
++ * working UFS). Lines are joined with " | "; the oldest are dropped first.
++ */
++static char ufs_diag[600];
++
++static void ufs_diag_add(const char *fmt, ...) __printflike(1, 2);
++static void
++ufs_diag_add(const char *fmt, ...)
++{
++	char line[200];
++	va_list ap;
++	va_start(ap, fmt);
++	vsnprintf(line, sizeof(line), fmt, ap);
++	va_end(ap);
++	const char *p = line;
++	if (strncmp(p, "HEROLTE UFS: ", 13) == 0) {
++		p += 13;
++	}
++	size_t n = strlen(p);
++	while (n > 0 && p[n - 1] == '\n') {
++		n--;
++	}
++	size_t have = strlen(ufs_diag);
++	size_t need = n + (have ? 3 : 0);
++	if (have + need >= sizeof(ufs_diag)) {
++		size_t drop = have + need - sizeof(ufs_diag) + 1;
++		if (drop >= have) {
++			have = 0;
++		} else {
++			memmove(ufs_diag, ufs_diag + drop, have - drop);
++			have -= drop;
++		}
++		ufs_diag[have] = '\0';
++		need = n + (have ? 3 : 0);
++		if (need >= sizeof(ufs_diag)) {
++			n = sizeof(ufs_diag) - 1 - (have ? 3 : 0);
++		}
++	}
++	if (have) {
++		memcpy(ufs_diag + have, " | ", 3);
++		have += 3;
++	}
++	memcpy(ufs_diag + have, p, n);
++	ufs_diag[have + n] = '\0';
++}
++
++#define UFSLOG(...) do { printf(__VA_ARGS__); ufs_diag_add(__VA_ARGS__); } while (0)
++
++const char *herolte_ufs_diag(void);
++const char *
++herolte_ufs_diag(void)
++{
++	return ufs_diag;
++}
++
+ #define REG_CAP         0x00
+ #define REG_IS          0x20
+ #define REG_IE          0x24
+@@ -254,7 +312,7 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+ 		uint64_t now = mach_absolute_time();
+ 		if (now > deadline) {
+ 			ufs_wr(REG_UTRLCLR, 1u);   /* BROKEN_REQ_LIST_CLR */
+-			printf("HEROLTE UFS: command 0x%02x timed out\n", cdb[0]);
++			UFSLOG("HEROLTE UFS: command 0x%02x timed out\n", cdb[0]);
+ 			return ETIMEDOUT;
+ 		}
+ 		if (sleepable && now >= spin_until) {
+@@ -288,7 +346,7 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+ 		su.sense_key = slen >= 3 ? s[2] & 0xf : 0xff;
+ 		su.asc = slen >= 13 ? s[12] : 0xff;
+ 		su.ascq = slen >= 14 ? s[13] : 0xff;
+-		printf("HEROLTE UFS: lun %u cmd 0x%02x failed: ocs 0x%x upiu 0x%x resp 0x%x status 0x%x"
++		UFSLOG("HEROLTE UFS: lun %u cmd 0x%02x failed: ocs 0x%x upiu 0x%x resp 0x%x status 0x%x"
+ 		    " sense len %u key 0x%x asc 0x%x ascq 0x%x\n",
+ 		    su.lun, cdb[0], ocs, ucd->resp[0], ucd->resp[6], ucd->resp[7],
+ 		    slen, su.sense_key, su.asc, su.ascq);
+@@ -322,7 +380,7 @@ ufs_write_blocks(uint64_t lba, uint32_t count)
+ 	if (!su.writable || !su.nblocks || count == 0 || count > BOUNCE_SIZE / UFS_BLOCK ||
+ 	    lba < su.first_block || lba - su.first_block >= su.nblocks ||
+ 	    count > su.nblocks - (lba - su.first_block) || lba + count - 1 > UINT32_MAX) {
+-		printf("HEROLTE UFS: refusing write of %u blocks at 0x%llx\n", count, lba);
++		UFSLOG("HEROLTE UFS: refusing write of %u blocks at 0x%llx\n", count, lba);
+ 		return EPERM;
+ 	}
+ 	uint8_t cdb[10] = {
+@@ -349,7 +407,7 @@ ufs_find_partition(const char *want)
+ 		return error;
+ 	}
+ 	if (memcmp(b, "EFI PART", 8) != 0) {
+-		printf("HEROLTE UFS: LUN %u has no GPT\n", su.lun);
++		UFSLOG("HEROLTE UFS: LUN %u has no GPT\n", su.lun);
+ 		return ENXIO;
+ 	}
+ 	uint64_t entry_lba;
+@@ -358,7 +416,7 @@ ufs_find_partition(const char *want)
+ 	memcpy(&nent, b + 80, 4);
+ 	memcpy(&esz, b + 84, 4);
+ 	if (esz != 128 || nent == 0 || nent * esz > BOUNCE_SIZE) {
+-		printf("HEROLTE UFS: unsupported GPT entries %u x %u\n", nent, esz);
++		UFSLOG("HEROLTE UFS: unsupported GPT entries %u x %u\n", nent, esz);
+ 		return ENXIO;
+ 	}
+ 	error = ufs_read_blocks(entry_lba, (nent * esz + UFS_BLOCK - 1) / UFS_BLOCK);
+@@ -401,7 +459,7 @@ ufs_find_partition(const char *want)
+ 		su.nblocks = last - first + 1;
+ 		return 0;
+ 	}
+-	printf("HEROLTE UFS: no GPT partition named \"%s\"\n", want);
++	UFSLOG("HEROLTE UFS: no GPT partition named \"%s\"\n", want);
+ 	return ENOENT;
+ }
+ 
+@@ -420,10 +478,10 @@ ufs_wake_device(void)
+ 	su.lun = 0xd0;                          /* UFS Device W-LUN */
+ 	for (int i = 0; i < 3 && (error = ufs_scsi(tur, sizeof(tur), 0, false)); i++) {
+ 	}
+-	printf("HEROLTE UFS: device W-LUN TEST UNIT READY %d\n", error);
++	UFSLOG("HEROLTE UFS: device W-LUN TEST UNIT READY %d\n", error);
+ 	for (int i = 0; i < 3 && (error = ufs_scsi(ssu, sizeof(ssu), 0, false)); i++) {
+ 	}
+-	printf("HEROLTE UFS: START STOP UNIT (ACTIVE) %d\n", error);
++	UFSLOG("HEROLTE UFS: START STOP UNIT (ACTIVE) %d\n", error);
+ 	su.lun = 0;
+ 	return error;
+ }
+@@ -454,7 +512,7 @@ ufs_read_layout(DTEntry node)
+ 	if (PE_parse_boot_argn("ufsprdtx", &arg, sizeof(arg)) && arg <= 128) {
+ 		su.prdt_extra = arg;
+ 	}
+-	printf("HEROLTE UFS: vendor HCI at +%#x, PRDT %u bytes apart, length +%u\n",
++	UFSLOG("HEROLTE UFS: vendor HCI at +%#x, PRDT %u bytes apart, length +%u\n",
+ 	    su.vs, su.prdt_stride, su.prdt_extra);
+ }
+ 
+@@ -490,7 +548,7 @@ ufs_detect_prdt(void)
+ 		}
+ 	}
+ 	if (error || memcmp(ref + UFS_BLOCK, "EFI PART", 8) != 0) {
+-		printf("HEROLTE UFS: PRDT check: one-block reads failed (%d)\n", error);
++		UFSLOG("HEROLTE UFS: PRDT check: one-block reads failed (%d)\n", error);
+ 		kfree_data(ref, bytes);
+ 		return error ? error : ENXIO;
+ 	}
+@@ -506,7 +564,7 @@ ufs_detect_prdt(void)
+ 		memset((void *)(su.dma + DMA_BOUNCE), 0xa5, bytes);
+ 		error = ufs_read_blocks(0, nblk);
+ 		bool same = !error && memcmp(ref, b, bytes) == 0;
+-		printf("HEROLTE UFS: PRDT check: %u bytes apart, length +%u: %s (%d)\n",
++		UFSLOG("HEROLTE UFS: PRDT check: %u bytes apart, length +%u: %s (%d)\n",
+ 		    su.prdt_stride, su.prdt_extra, same ? "good" : "wrong", error);
+ 		if (same) {
+ 			kfree_data(ref, bytes);
+@@ -516,7 +574,7 @@ ufs_detect_prdt(void)
+ 	su.prdt_stride = first_stride;
+ 	su.prdt_extra = first_extra;
+ 	kfree_data(ref, bytes);
+-	printf("HEROLTE UFS: PRDT check: no format works for multi-block reads\n");
++	UFSLOG("HEROLTE UFS: PRDT check: no format works for multi-block reads\n");
+ 	return EIO;
+ }
+ 
+@@ -525,16 +583,16 @@ ufs_take_over_host(void)
+ {
+ 	uint32_t hce = ufs_rd(REG_HCE), hcs = ufs_rd(REG_HCS);
+ 	if (!(hce & 1) || !(hcs & HCS_DP) || !(hcs & HCS_UTRLRDY)) {
+-		printf("HEROLTE UFS: host not ready (hce 0x%x hcs 0x%x)\n", hce, hcs);
++		UFSLOG("HEROLTE UFS: host not ready (hce 0x%x hcs 0x%x)\n", hce, hcs);
+ 		return ENXIO;
+ 	}
+ 	if (ufs_rd(REG_UTRLDBR)) {
+-		printf("HEROLTE UFS: requests outstanding from the bootloader\n");
++		UFSLOG("HEROLTE UFS: requests outstanding from the bootloader\n");
+ 		return EBUSY;
+ 	}
+ 	/* With RAM above 4 GiB (mkadt.py --highmem) the DMA memory can be there too. */
+ 	if (((su.dma_pa + DMA_SIZE - 1) >> 32) && !(ufs_rd(REG_CAP) & CAP_64AS)) {
+-		printf("HEROLTE UFS: DMA memory at 0x%llx but the host has no 64-bit addressing\n",
++		UFSLOG("HEROLTE UFS: DMA memory at 0x%llx but the host has no 64-bit addressing\n",
+ 		    su.dma_pa);
+ 		return ENXIO;
+ 	}
+@@ -548,7 +606,7 @@ ufs_take_over_host(void)
+ 	/* Never ring a doorbell unless the host uses our list. */
+ 	if (ufs_rd(REG_UTRLBA) != (uint32_t)list || ufs_rd(REG_UTRLBAU) != (uint32_t)(list >> 32) ||
+ 	    !(ufs_rd(REG_UTRLRSR) & 1)) {
+-		printf("HEROLTE UFS: host did not take our request list\n");
++		UFSLOG("HEROLTE UFS: host did not take our request list\n");
+ 		return EIO;
+ 	}
+ 	return 0;
+@@ -895,7 +953,7 @@ herolte_ufs_init(void)
+ 	if (SecureDTLookupEntry(NULL, "/herolte-ufs", &node) != kSuccess ||
+ 	    SecureDTGetProperty(node, "reg", (void const **)&reg, &size) != kSuccess ||
+ 	    size < 2 * sizeof(uintptr_t)) {
+-		printf("HEROLTE UFS: no /herolte-ufs node in the device tree\n");
++		UFSLOG("HEROLTE UFS: no /herolte-ufs node in the device tree\n");
+ 		return ENXIO;
+ 	}
+ 	PE_parse_boot_argn("ufsroot", want, sizeof(want));
+@@ -911,7 +969,7 @@ herolte_ufs_init(void)
+ 	su.regs = ml_io_map(reg[0], MAX(reg[1], (uintptr_t)HEROLTE_UFS_MAP));
+ 	if (kmem_alloc_contig(kernel_map, &su.dma, DMA_SIZE, PAGE_MASK, 0, 0,
+ 	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+-		printf("HEROLTE UFS: no contiguous DMA memory\n");
++		UFSLOG("HEROLTE UFS: no contiguous DMA memory\n");
+ 		return ENOMEM;
+ 	}
+ 	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)su.dma);
+@@ -939,6 +997,11 @@ herolte_ufs_init(void)
+ 	if (!error) {
+ 		error = ufs_find_partition(want);
+ 	}
++	if (error) {
++		UFSLOG("HEROLTE UFS: init %d: cap 0x%x hcs 0x%x hce 0x%x is 0x%x utrlba 0x%x:%x rsr 0x%x dbr 0x%x dma 0x%llx\n",
++		    error, ufs_rd(REG_CAP), ufs_rd(REG_HCS), ufs_rd(REG_HCE), ufs_rd(REG_IS),
++		    ufs_rd(REG_UTRLBAU), ufs_rd(REG_UTRLBA), ufs_rd(REG_UTRLRSR), ufs_rd(REG_UTRLDBR), su.dma_pa);
++	}
+ 	lck_mtx_unlock(&herolte_ufs_lock);
+ 	if (error) {
+ 		return error;
+@@ -958,7 +1021,7 @@ herolte_ufs_init(void)
+ 	/* Only now, with the partition bounds known, can writes be allowed. */
+ 	su.writable = (rw != 0);
+ 	su.ready = true;
+-	printf("HEROLTE UFS: \"%s\" on LUN %u: first block 0x%llx, %llu MiB, %s, DMA at 0x%llx\n",
++	UFSLOG("HEROLTE UFS: \"%s\" on LUN %u: first block 0x%llx, %llu MiB, %s, DMA at 0x%llx\n",
+ 	    want, su.lun, su.first_block, su.nblocks * UFS_BLOCK >> 20,
+ 	    su.writable ? "read-write" : "read-only", su.dma_pa);
+ 	herolte_log_start();
+@@ -978,21 +1041,21 @@ herolte_ufs_probe(void)
+ 	if (SecureDTLookupEntry(NULL, "/herolte-ufs", &node) != kSuccess ||
+ 	    SecureDTGetProperty(node, "reg", (void const **)&reg, &size) != kSuccess ||
+ 	    size < 2 * sizeof(uintptr_t)) {
+-		printf("HEROLTE UFS: probe: no /herolte-ufs node\n");
++		UFSLOG("HEROLTE UFS: probe: no /herolte-ufs node\n");
+ 		return;
+ 	}
+ 	if (!su.regs) {
+ 		ufs_read_layout(node);
+ 		su.regs = ml_io_map(reg[0], MAX(reg[1], (uintptr_t)HEROLTE_UFS_MAP));
+ 	}
+-	printf("HEROLTE UFS: probe: cap 0x%x ver 0x%x hcs 0x%x hce 0x%x is 0x%x utrlba 0x%x:%x dbr 0x%x rsr 0x%x\n",
++	UFSLOG("HEROLTE UFS: probe: cap 0x%x ver 0x%x hcs 0x%x hce 0x%x is 0x%x utrlba 0x%x:%x dbr 0x%x rsr 0x%x\n",
+ 	    ufs_rd(REG_CAP), ufs_rd(REG_VER), ufs_rd(REG_HCS), ufs_rd(REG_HCE), ufs_rd(REG_IS),
+ 	    ufs_rd(REG_UTRLBAU), ufs_rd(REG_UTRLBA), ufs_rd(REG_UTRLDBR), ufs_rd(REG_UTRLRSR));
+-	printf("HEROLTE UFS: probe: txprdt 0x%x rxprdt 0x%x nexus 0x%x\n",
++	UFSLOG("HEROLTE UFS: probe: txprdt 0x%x rxprdt 0x%x nexus 0x%x\n",
+ 	    ufs_rd(VS_TXPRDT_ENTRY_SIZE), ufs_rd(VS_RXPRDT_ENTRY_SIZE), ufs_rd(VS_UTRL_NEXUS_TYPE));
+ 	if (!su.dma && kmem_alloc_contig(kernel_map, &su.dma, DMA_SIZE, PAGE_MASK, 0, 0,
+ 	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+-		printf("HEROLTE UFS: probe: no contiguous DMA memory\n");
++		UFSLOG("HEROLTE UFS: probe: no contiguous DMA memory\n");
+ 		return;
+ 	}
+ 	su.dma_pa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)su.dma));
+@@ -1010,7 +1073,7 @@ herolte_ufs_probe(void)
+ 			su.lun = (uint8_t)lun;
+ 			for (int i = 0; i < 3 && (e = ufs_scsi(tur, sizeof(tur), 0, false)); i++) {
+ 			}
+-			printf("HEROLTE UFS: probe: lun %u TEST UNIT READY %d\n", lun, e);
++			UFSLOG("HEROLTE UFS: probe: lun %u TEST UNIT READY %d\n", lun, e);
+ 		}
+ 		su.lun = 0;
+ 		(void)ufs_detect_prdt();
+@@ -1018,7 +1081,7 @@ herolte_ufs_probe(void)
+ 	const uint8_t *b = (const uint8_t *)(su.dma + DMA_BOUNCE);
+ 	if (!error) {
+ 		error = ufs_read_blocks(1, 1);
+-		printf("HEROLTE UFS: probe: READ(10) LBA1 %d, signature %.8s\n", error,
++		UFSLOG("HEROLTE UFS: probe: READ(10) LBA1 %d, signature %.8s\n", error,
+ 		    error ? "-" : (const char *)b);
+ 	}
+ 	if (!error && memcmp(b, "EFI PART", 8) == 0) {
+@@ -1027,7 +1090,7 @@ herolte_ufs_probe(void)
+ 		memcpy(&entry_lba, b + 72, 8);
+ 		memcpy(&nent, b + 80, 4);
+ 		memcpy(&esz, b + 84, 4);
+-		printf("HEROLTE UFS: probe: GPT entries %u x %u at LBA %llu\n", nent, esz, entry_lba);
++		UFSLOG("HEROLTE UFS: probe: GPT entries %u x %u at LBA %llu\n", nent, esz, entry_lba);
+ 		if (esz == 128 && nent && nent * esz <= BOUNCE_SIZE &&
+ 		    !ufs_read_blocks(entry_lba, (nent * esz + UFS_BLOCK - 1) / UFS_BLOCK)) {
+ 			for (uint32_t i = 0; i < nent; i++) {
+@@ -1048,13 +1111,13 @@ herolte_ufs_probe(void)
+ 					name[c] = (char)ch;
+ 				}
+ 				name[c] = 0;
+-				printf("HEROLTE UFS: p%u %s %llu+%llu (%llu MiB)\n", i + 1, name,
++				UFSLOG("HEROLTE UFS: p%u %s %llu+%llu (%llu MiB)\n", i + 1, name,
+ 				    first, last - first + 1, (last - first + 1) * UFS_BLOCK >> 20);
+ 			}
+ 		}
+ 	}
+ 	lck_mtx_unlock(&herolte_ufs_lock);
+-	printf("HEROLTE UFS: probe done (%d)\n", error);
++	UFSLOG("HEROLTE UFS: probe done (%d)\n", error);
+ }
+ 
+ /* Root device for rd=ufsroot0 (IOFindBSDRoot). */
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index d7a38ae..77a54f2 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -819,10 +819,12 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 	}
+ 	if (strcmp(rdBootVar, "ufsroot0") == 0) {
+ 		extern int herolte_ufs_rootdev(dev_t *dev);
++		extern const char *herolte_ufs_diag(void);
+ 		OSSafeReleaseNULL(matching);
+ 		int ufs_error = herolte_ufs_rootdev(root);
+ 		if (ufs_error) {
+-			panic("IOFindBSDRoot: HEROLTE UFS root %s unavailable: %d", rdBootVar, ufs_error);
++			panic("IOFindBSDRoot: HEROLTE UFS root %s unavailable: %d [%s]", rdBootVar, ufs_error,
++			    herolte_ufs_diag());
+ 		}
+ 		strlcpy(rootName, rdBootVar, rootNameSize);
+ 		IOLog("BSD root: %s, major %d, minor %d\n", rootName, major(*root), minor(*root));
