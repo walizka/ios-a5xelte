@@ -71,3 +71,15 @@ Brak: GPU (Mali-G76), dotyk sec_ts, Wi-Fi, bateria, dźwięk, modem.
   `/dev/block/by-name`). Brak `/dev/mem`.
 - Następny krok: patch 0401 wkłada ostatnie komunikaty UFS i rejestry hosta do
   treści paniki.
+
+## 2026-12-09: diagnoza UFS (patch 0401) i poprawka SMU (0402)
+
+- Treść paniki z 0401: TEST UNIT READY przechodzi, każdy READ(10) kończy się
+  `ocs 0xf upiu 0x0 resp 0x0`, wszystkie formaty PRDT "wrong", na końcu
+  `cap 0x1383ff1f hcs 0x10f hce 0x1 utrlba 0x9:03710000 rsr 0x0` (host sam
+  zdjął run-stop), DMA na 0x903710000.
+- Linux 9820 (Lineage `ufshcd.c`): wpisy PRDT co 128 B, długość = n*16+16,
+  czyli tak jak w ADT. Różnica: `exynos_fmp_sec_cfg` wywołuje SMC
+  0xC2001810 (FMP_SECURITY, 0, fmp-id 0, desc type 3) i SMC 0xC2001850
+  (SMU_INIT, smu-id 0) przed użyciem hosta. 0402 robi to samo (raz, przed
+  pierwszym poleceniem; `ufssmu=0` wyłącza).
