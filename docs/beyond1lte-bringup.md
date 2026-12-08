@@ -71,7 +71,7 @@ adresy w `xnu_boot.c` / `mkadt_beyond1lte.py` przed etapem 1.
 
 ```sh
 python3 tools/mkadt_beyond1lte.py b1.adt --cpus 8 [--donor research/ipsw-x/d22ap.adt]
-CMDLINE="debug=0xc keepsyms=1 -noprogress cpus=1 rd=ufsroot0 ufsprobe=1 wdt=-1 -wdt_no_pmu b1twrp=600"
+CMDLINE="debug=0xc keepsyms=1 -noprogress cpus=1 rd=ufsroot0 ufsprobe=1 wdt=-1 -wdt_no_pmu vm_compression_limit=98304 b1twrp=600"
 python3 tools/mkpayload.py kernel.development.beyond1lte b1.adt payload.bin --cmdline "$CMDLINE"
 python3 tools/beyond1lte-pack-boot.py pack boot-stock.img shim/beyond1lte/out/xnu_boot.Image \
   xnu-boot.img --append payload.bin

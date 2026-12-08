@@ -27,3 +27,25 @@ Niewiadome, do sprawdzenia na telefonie (w tej kolejności):
 5. Czy CPU_ON z trampoliną 0x8fffe000 budzi rdzenie (`cpus=8`).
 
 Brak: GPU (Mali-G76), dotyk sec_ts, Wi-Fi, bateria, dźwięk, modem.
+
+## 2026-12-08: pierwszy build CI i XNU w QEMU
+
+- CI run 48062909864 (fork, gałąź `beyond1lte`, macos-15-intel): build OK za
+  pierwszym razem, `kernel.development.beyond1lte` (17,4 MB), sprawdzony LSE.
+- QEMU virt (`secure=on,virtualization=on,gic-version=2`, `-smp 2`, 40G RAM z
+  pliku rzadkiego), loader `xnu_boot` + prawdziwy payload: loader przechodzi
+  wszystkie sprawdzenia (status 5), skok do XNU, MMU włączone. XNU dochodzi do
+  montowania roota: VM, IOKit, platform expert, AppleCLCD 1440x3040 na
+  0xca000000, HID, AMFI, HFS, sieć, `BEYOND1LTE KEYS`, `HEROLTE UFS` (QEMU nie
+  ma UFS, więc dalej nie idzie). Test-ADT z GIC QEMU (0x08000000), tylko do QEMU.
+- Wnioski z QEMU:
+  - **Bez `vm_compression_limit=98304` panic w `kmem_range_init`**
+    (kompresor 16x RAM, jak na S7). Dodane do zalecanej linii poleceń.
+  - Bez rozszerzeń bezpieczeństwa GIC (`secure=off`) żadne IRQ nie dochodzi:
+    kod włącza tylko bit 0 GICC_CTLR, czyli Group 1 w widoku non-secure.
+    Na telefonie jądro działa non-secure, więc tak jest dobrze.
+  - 30 s przerwy przed `clock_initialize_calendar`: czekanie na IORTC (brak
+    sterownika RTC), tak samo jak na S7. Nieszkodliwe.
+- Przegląd: na BEYOND1LTE nie startuje żaden sterownik S7 piszący do stałych
+  adresów (Wi-Fi PCIe, DVFS/heropower, audio, wibracja, PMIC/APM, dotyk, GPU,
+  ładowarka, DECON/VGR). `herolte_wifi_early` to tylko programowy `en0`.
