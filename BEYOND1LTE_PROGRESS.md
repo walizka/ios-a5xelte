@@ -83,3 +83,17 @@ Brak: GPU (Mali-G76), dotyk sec_ts, Wi-Fi, bateria, dźwięk, modem.
   0xC2001810 (FMP_SECURITY, 0, fmp-id 0, desc type 3) i SMC 0xC2001850
   (SMU_INIT, smu-id 0) przed użyciem hosta. 0402 robi to samo (raz, przed
   pierwszym poleceniem; `ufssmu=0` wyłącza).
+
+## 2026-12-09: UFS działa (0402), root iOS 16.7.16 na userdata, launchd startuje
+
+- Z 0402: `smc FMP_SECURITY 0x0 SMU_INIT 0x0`, PRDT 128/+16 "good", GPT S10
+  (34 partycje, `userdata` p34 4509952+26726139, 104398 MiB) czytany, herolog
+  działa (`ufsrw=1`).
+- Root: workflow `ios-root` w prywatnym repo (iPhone10,3 16.7.16, 20 GiB HFSX),
+  wgrany `herolte-flash-root.py` przez TWRP (`HERO_USERDATA=/dev/block/
+  platform/13d60000.ufs/by-name/userdata`), sygnatura `HX` na LBA 2.
+- Boot z ADT z drzewem d22ap: `hfs: mounted IOSROOT`, `load_init_program
+  /sbin/launchd`, `exec launchd`, potem launchd ~100% CPU bez żadnego
+  komunikatu dyld/libignition; sampler pokazuje tylko nagłówek (`slide 0x0
+  mh 0x1012dc000`), żadnego wątku z 64-bitowym stanem użytkownika.
+- 0403: liczniki wyjątków użytkownika po klasie + stan wątków w samplerze.

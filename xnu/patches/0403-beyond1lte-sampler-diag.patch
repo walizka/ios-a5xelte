@@ -1,0 +1,104 @@
+BEYOND1LTE: user exception counters and thread state in the process sampler.
+
+On the S10 launchd runs at full CPU right after exec and the sampler
+printed no thread (no 64-bit user state). Count user synchronous
+exceptions by class (last ESR/FAR/PC kept), print every thread of a
+sampled task with its state, wait event and kernel PC, and add
+sweetsample_d=N (seconds before the first sample, default 90).
+
+diff --git a/bsd/dev/sweet_sample.c b/bsd/dev/sweet_sample.c
+index 7620c41..02bab38 100644
+--- a/bsd/dev/sweet_sample.c
++++ b/bsd/dev/sweet_sample.c
+@@ -80,7 +80,13 @@ sweet_sample_thread(__unused void *arg, __unused wait_result_t wr)
+ 	if (seconds < 1) {
+ 		seconds = 1;
+ 	}
+-	(void)tsleep(&chan, PZERO, "sweetsmp", 90 * hz);
++	/* boot-arg sweetsample_d=N: seconds before the first sample (90) */
++	int first = 90;
++	PE_parse_boot_argn("sweetsample_d", &first, sizeof(first));
++	if (first < 1) {
++		first = 1;
++	}
++	(void)tsleep(&chan, PZERO, "sweetsmp", first * hz);
+ 	for (int i = 0; i < 40; i++) {
+ 		printf("SMP --- sample %d\n", i);
+ 		proc_iterate(PROC_ALLPROCLIST, sweet_sample_proc, NULL, NULL, NULL);
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 49883fc..6437ce3 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -631,6 +631,19 @@ sleh_synchronous(arm_context_t *context, uint32_t esr, vm_offset_t far)
+ #endif
+ 	bool is_user = PSR64_IS_USER(get_saved_state_cpsr(state));
+ 
++#if defined(ARM64_BOARD_CONFIG_BEYOND1LTE)
++	/* Bring-up: user exceptions by class, read by the sampler (osfmk/kern/exception.c). */
++	if (is_user) {
++		extern uint64_t b1_uexc_count[64];
++		extern uint64_t b1_uexc_last_far, b1_uexc_last_pc;
++		extern uint32_t b1_uexc_last_esr;
++		b1_uexc_count[class & 63]++;
++		b1_uexc_last_far = far;
++		b1_uexc_last_pc = get_saved_state_pc(state);
++		b1_uexc_last_esr = esr;
++	}
++#endif
++
+ 	/*
+ 	 * Use KERNEL_DEBUG_CONSTANT_IST here to avoid producing tracepoints
+ 	 * that would disclose the behavior of PT_DENY_ATTACH processes.
+diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
+index 76d70b9..59b6220 100644
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -1005,6 +1005,12 @@ sweet_crash_strings(const char *name)
+  */
+ void sweet_sample_task(const char *name, int pid, task_t task);
+ 
++#if defined(ARM64_BOARD_CONFIG_BEYOND1LTE)
++uint64_t b1_uexc_count[64];
++uint64_t b1_uexc_last_far, b1_uexc_last_pc;
++uint32_t b1_uexc_last_esr;
++#endif
++
+ void
+ sweet_sample_task(const char *name, int pid, task_t task)
+ {
+@@ -1019,6 +1025,19 @@ sweet_sample_task(const char *name, int pid, task_t task)
+ 		vm_shared_region_deallocate(sr);
+ 	}
+ 	printf("SMP %s[%d] slide 0x%llx mh 0x%llx\n", name, pid, slide, task->mach_header_vm_address);
++#if defined(ARM64_BOARD_CONFIG_BEYOND1LTE)
++	{
++		char ex[300];
++		int en = snprintf(ex, sizeof(ex), "SMP uexc");
++		for (int c = 0; c < 64 && en < (int)sizeof(ex) - 24; c++) {
++			if (b1_uexc_count[c]) {
++				en += snprintf(ex + en, sizeof(ex) - en, " ec%02x:%llu", c, b1_uexc_count[c]);
++			}
++		}
++		printf("%s | last esr 0x%x far 0x%llx pc 0x%llx\n", ex, b1_uexc_last_esr,
++		    b1_uexc_last_far, b1_uexc_last_pc);
++	}
++#endif
+ 
+ 	task_lock(task);
+ 	queue_iterate(&task->threads, thread, thread_t, task_threads) {
+@@ -1027,6 +1046,15 @@ sweet_sample_task(const char *name, int pid, task_t task)
+ 		int n;
+ 		uint64_t fp;
+ 
++#if defined(ARM64_BOARD_CONFIG_BEYOND1LTE)
++		{
++			arm_saved_state_t *ks = thread->machine.kpcb;
++			printf("SMP %s thread %p state 0x%x wait 0x%llx uregs %p%s kpcb pc 0x%llx lr 0x%llx\n", name,
++			    thread, thread->state, (unsigned long long)thread->wait_event, ss,
++			    (ss && is_saved_state64(ss)) ? "" : " (not 64)",
++			    ks ? get_saved_state_pc(ks) : 0ULL, ks ? get_saved_state_lr(ks) : 0ULL);
++		}
++#endif
+ 		if (ss == NULL || !is_saved_state64(ss)) {
+ 			continue;
+ 		}
