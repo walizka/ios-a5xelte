@@ -1,0 +1,108 @@
+BEYOND1LTE: power the touch IC (S2MPS19 LDO19M, LDO27M over Speedy).
+
+The 0409 boot found SCL/SDA low and the controller never clocked a byte:
+the sec_ts supplies are off after S-Boot. Turn LDO19 (tsp_io) and LDO27
+(tsp_avdd) on through Speedy bus 0, register layout as in Linux/LK speedy,
+LDO control 0x45+n bits [7:6] (Mu-Silicium S2mps19 notes). b1touchpwr=0 skips it.
+
+diff --git a/bsd/dev/beyond1lte_touch.c b/bsd/dev/beyond1lte_touch.c
+index 1288bc3..1fef1d1 100644
+--- a/bsd/dev/beyond1lte_touch.c
++++ b/bsd/dev/beyond1lte_touch.c
+@@ -217,6 +217,85 @@ bt_init(unsigned attempt)
+ 	return ok;
+ }
+ 
++/*
++ * Touch supplies: S2MPS19 (Speedy bus 0 at 0x15970000, PM slave 1) LDO19M
++ * tsp_io and LDO27M tsp_avdd; LDOn control register 0x45 + n, bits [7:6]
++ * 3 = on. Register layout from Linux/LK speedy drivers: CTRL 0x0,
++ * FIFO_CTRL 0x4, CMD 0x8, INT_ENABLE 0xc, INT_STATUS 0x10, TX 0x34, RX 0x38.
++ * The bus is shared with the APM: one short transfer at a time, no reset.
++ */
++#define SPD_PA          0x15970000u
++static vm_offset_t bt_spd;
++
++static uint32_t sr(unsigned o) { uint32_t v = *(volatile uint32_t *)(bt_spd + o); __asm__ volatile ("dmb oshld" ::: "memory"); return v; }
++static void sw(unsigned o, uint32_t v) { *(volatile uint32_t *)(bt_spd + o) = v; __asm__ volatile ("dsb osh" ::: "memory"); }
++
++static int
++spd_xfer(uint8_t reg, bool read, uint8_t *val)
++{
++	uint32_t addr = ((1u << 8) | reg) & 0xfff;
++	sw(0x4, sr(0x4) | (1u << 31));                          /* FIFO reset */
++	sw(0x4, (sr(0x4) & ~0xffffu) | 1u | (1u << 8));         /* RX/TX trigger 1 */
++	sw(0x10, 0xffffffffu);
++	sw(0xc, read ? (0xeu | (1u << 8) | (1u << 9) | (7u << 16) | (1u << 30)) :
++	    (0xfu | (1u << 4) | (3u << 20) | (1u << 30)));
++	sw(0x8, (addr << 7) | (1u << 19) | (read ? 0 : (1u << 20)));
++	if (!read) {
++		sw(0x34, *val);
++	}
++	for (unsigned t = 0; t < 2000; t++) {
++		uint32_t st = sr(0x10);
++		uint32_t done = read ? (st & ((1u << 8) | (1u << 9))) : (st & 1u);
++		if (st & (0xeu | (7u << 16) | (3u << 20) | (1u << 31))) {
++			sw(0x10, 0xffffffffu);
++			return (int)st;
++		}
++		if (done) {
++			sw(0x10, 0xffffffffu);
++			if (read) {
++				*val = (uint8_t)sr(0x38);
++			}
++			return 0;
++		}
++		delay(5);
++	}
++	return -1;
++}
++
++static void
++bt_power_on(void)
++{
++	int pwr = 1;
++	PE_parse_boot_argn("b1touchpwr", &pwr, sizeof(pwr));
++	if (!pwr) {
++		return;
++	}
++	bt_spd = ml_io_map(SPD_PA, 0x2000);
++	if (!bt_spd) {
++		return;
++	}
++	printf("B1 TOUCH PWR: speedy ctrl=0x%x fifo=0x%x status=0x%x\n", sr(0), sr(0x4), sr(0x104));
++	if (!(sr(0) & 1)) {
++		printf("B1 TOUCH PWR: speedy not enabled; leaving it\n");
++		return;
++	}
++	const uint8_t ldos[2] = {19, 27};
++	for (unsigned i = 0; i < 2; i++) {
++		uint8_t reg = (uint8_t)(0x45 + ldos[i]), v = 0;
++		int e = spd_xfer(reg, true, &v);
++		printf("B1 TOUCH PWR: LDO%u reg 0x%x = 0x%x (err %d)\n", ldos[i], reg, v, e);
++		if (e != 0 || (v & 0xc0) == 0xc0) {
++			continue;
++		}
++		v = (uint8_t)((v & ~0xc0u) | 0xc0u);
++		e = spd_xfer(reg, false, &v);
++		uint8_t back = 0;
++		int e2 = spd_xfer(reg, true, &back);
++		printf("B1 TOUCH PWR: LDO%u on: write err %d, reads 0x%x (err %d)\n", ldos[i], e, back, e2);
++	}
++	bt_msleep(70);
++}
++
+ static void
+ bt_release_all(void)
+ {
+@@ -273,8 +352,9 @@ bt_thread(__unused void *arg, __unused wait_result_t wr)
+ 	/* Let SpringBoard come up first; log the state, then wait for the
+ 	 * persistent log flush (10 s) before the first MMIO access. */
+ 	bt_msleep(20000);
+-	printf("B1 TOUCH: probing HSI2C10 0x%x\n", BT_I2C_PA);
++	printf("B1 TOUCH: powering the IC through the S2MPS19, then HSI2C10 0x%x\n", BT_I2C_PA);
+ 	bt_msleep(11000);
++	bt_power_on();
+ 	printf("B1 TOUCH: usi=0x%x ctl=0x%x conf=0x%x fs1=0x%x fs2=0x%x fs3=0x%x usicon=0x%x gpp1 con=0x%x dat=0x%x pud=0x%x\n",
+ 	    *(volatile uint32_t *)(bt_usi + 0x1c), r(0), r(0x40), r(0x60), r(0x64), r(0x68), r(0xc4),
+ 	    *(volatile uint32_t *)(bt_gpp + 0x20), *(volatile uint32_t *)(bt_gpp + 0x24),
