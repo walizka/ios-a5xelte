@@ -1,0 +1,21 @@
+HeroGPU: say who opens the GPU.
+
+0413: the bring-up ran before the selftest, yet no client ever called a method.
+
+diff --git a/iokit/Kernel/arm/HeroGPU.cpp b/iokit/Kernel/arm/HeroGPU.cpp
+index eb8abef..9d0e4de 100644
+--- a/iokit/Kernel/arm/HeroGPU.cpp
++++ b/iokit/Kernel/arm/HeroGPU.cpp
+@@ -350,7 +350,11 @@ HeroGPUUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type
+ 	fTask = owningTask;
+ 	fLock = IOLockAlloc();
+ 	fBOs = (struct herogpu_bo *)IOMallocZeroData(HEROGPU_MAX_BOS * sizeof(*fBOs));
+-	return fLock != NULL && fBOs != NULL && herolte_gpu_up();
++	bool up = fLock != NULL && fBOs != NULL && herolte_gpu_up();
++	char name[32];
++	proc_selfname(name, sizeof(name));
++	IOLog("HEROGPU: open by %s type %u -> %s\n", name, (unsigned)type, up ? "ok" : "refused");
++	return up;
+ }
+ 
+ IOReturn
