@@ -1,0 +1,158 @@
+beyond1lte 0434: GPU clock from 156 to 455 MHz (PLL_G3D, b1gpu_mhz=), falls back on failed jobs; CPU PLLs logged
+
+diff --git a/bsd/dev/beyond1lte_gpu.c b/bsd/dev/beyond1lte_gpu.c
+index 4f43e8f..3df4e92 100644
+--- a/bsd/dev/beyond1lte_gpu.c
++++ b/bsd/dev/beyond1lte_gpu.c
+@@ -206,6 +206,135 @@ bg_mmu_flush(void)
+ 	return bg_as_command(2) && bg_as_command(4);
+ }
+ 
++/*
++ * 0434: the GPU clock. Boot ios23 measured 156 MHz (cycle counter): S-Boot's level, and nothing here changed it
++ * (Samsung's kernel asks ACPM, dvfs_g3d). The clock path (Samsung cal-if exynos9820 cmucal-node/sfr):
++ * PLL_G3D (CMU_CMU 0x1a240000 +0x140, PLL_0818X: 26 MHz x M / (P x 2^S); M [25:16], P [13:8], S [2:0],
++ * ENABLE 31, STABLE 29) -> MUX_CLKCMU_G3D_BUS_USER (CMU_G3D 0x18400000 +0x120, select bit 4: 1 = PLL_G3D,
++ * busy 7) -> MUX_CLK_G3D_BUSD (+0x1000, bit 0: 0 = BUS_USER, 1 = SWITCH_USER; busy 16) = the GPU.
++ * Set here, before the first job, with the GPU on the switch clock while the PLL relocks. The voltage stays
++ * S-Boot's (only ACPM sets it): boot-arg b1gpu_mhz (default 455, 0: leave alone); jobs that fail right after
++ * put the old PLL value back (bg_clock_fallback). And the CPU clusters' PLLs, logged.
++ */
++#define BG_CMU_CMU_PA       0x1a240000u
++#define BG_CMU_G3D_PA       0x18400000u
++static vm_offset_t bg_cmu, bg_cmu_g3d;
++static uint32_t bg_pll_old;
++static bool bg_pll_raised;
++
++static uint32_t
++bg_pll_mhz(uint32_t con)
++{
++	uint32_t m = (con >> 16) & 0x3ff, p = (con >> 8) & 0x3f, sdiv = con & 7;
++	return p ? (uint32_t)(26ull * m / ((uint64_t)p << sdiv)) : 0;
++}
++
++static bool
++bg_wait_clear(vm_offset_t reg, uint32_t bit)
++{
++	for (int i = 0; i < 1000; i++) {
++		if ((*(volatile uint32_t *)reg & bit) == 0) {
++			return true;
++		}
++		delay(1);
++	}
++	return false;
++}
++
++static void
++bg_mux(vm_offset_t reg, uint32_t sel, uint32_t value, uint32_t busy)
++{
++	volatile uint32_t *r = (volatile uint32_t *)reg;
++	*r = (*r & ~sel) | (value ? sel : 0);
++	__asm__ volatile ("dsb sy" ::: "memory");
++	(void)bg_wait_clear(reg, busy);
++}
++
++static bool
++bg_pll_set(uint32_t con_value)
++{
++	volatile uint32_t *con = (volatile uint32_t *)(bg_cmu + 0x140);
++	vm_offset_t bus_user = bg_cmu_g3d + 0x120, busd = bg_cmu_g3d + 0x1000;
++
++	bg_mux(busd, 1u, 1, 1u << 16);                  /* the GPU on the switch clock */
++	bg_mux(bus_user, 1u << 4, 0, 1u << 7);          /* BUS_USER on the oscillator */
++	*con = *con & ~(1u << 31);                      /* PLL off */
++	__asm__ volatile ("dsb sy" ::: "memory");
++	delay(2);
++	*con = (con_value & 0x03ff3f07u) | (1u << 31);  /* P, M, S; on */
++	__asm__ volatile ("dsb sy" ::: "memory");
++	bool stable = false;
++	for (int i = 0; i < 2000 && !stable; i++) {
++		stable = (*con & (1u << 29)) != 0;
++		if (!stable) {
++			delay(1);
++		}
++	}
++	if (stable) {
++		bg_mux(bus_user, 1u << 4, 1, 1u << 7);  /* BUS_USER on PLL_G3D */
++		bg_mux(busd, 1u, 0, 1u << 16);          /* the GPU on BUS_USER */
++	}
++	return stable;
++}
++
++static void
++bg_clock_setup(void)
++{
++	int mhz = 455;
++	PE_parse_boot_argn("b1gpu_mhz", &mhz, sizeof(mhz));
++	bg_cmu = ml_io_map(BG_CMU_CMU_PA, 0x1000);
++	bg_cmu_g3d = ml_io_map(BG_CMU_G3D_PA, 0x2000);
++	vm_offset_t cl0 = ml_io_map(0x1d020000u, 0x1000), cl1 = ml_io_map(0x1d030000u, 0x1000);
++	vm_offset_t cl2 = ml_io_map(0x1d120000u, 0x1000);
++	if (cl0 && cl1 && cl2) {
++		uint32_t c0 = *(volatile uint32_t *)(cl0 + 0x160), c1 = *(volatile uint32_t *)(cl1 + 0x120);
++		uint32_t c2 = *(volatile uint32_t *)(cl2 + 0x120);
++		printf("B1 CLK: CPU PLLs: little %#x (~%u MHz) mid %#x (~%u MHz) big %#x (~%u MHz)\n", c0, bg_pll_mhz(c0),
++		    c1, bg_pll_mhz(c1), c2, bg_pll_mhz(c2));
++	}
++	if (!bg_cmu || !bg_cmu_g3d) {
++		return;
++	}
++	bg_pll_old = *(volatile uint32_t *)(bg_cmu + 0x140);
++	printf("B1 CLK: PLL_G3D %#x (~%u MHz), BUS_USER %#x, SWITCH_USER %#x, BUSD %#x, SWITCH div %#x\n", bg_pll_old,
++	    bg_pll_mhz(bg_pll_old), *(volatile uint32_t *)(bg_cmu_g3d + 0x120), *(volatile uint32_t *)(bg_cmu_g3d + 0x140),
++	    *(volatile uint32_t *)(bg_cmu_g3d + 0x1000), *(volatile uint32_t *)(bg_cmu + 0x1870));
++	if (mhz <= 0) {
++		return;
++	}
++	if (mhz < 160) {
++		mhz = 160;
++	}
++	if (mhz > 702) {
++		mhz = 702;
++	}
++	uint32_t m = (uint32_t)mhz * 4u / 26u;          /* P 1, S 2: 6.5 MHz steps */
++	uint32_t want = (m << 16) | (1u << 8) | 2u;
++	if ((bg_pll_old & (1u << 31)) == 0 || bg_pll_mhz(bg_pll_old) == 0 || bg_pll_mhz(bg_pll_old) > 1000) {
++		printf("B1 CLK: PLL_G3D does not look like a running 0818X PLL: left alone\n");
++		return;
++	}
++	bool ok = bg_pll_set(want);
++	if (!ok) {
++		(void)bg_pll_set(bg_pll_old);
++	}
++	bg_pll_raised = ok;
++	printf("B1 CLK: GPU clock %s: PLL_G3D %#x (~%u MHz), BUS_USER %#x, BUSD %#x\n", ok ? "raised" : "NOT locked, put back",
++	    *(volatile uint32_t *)(bg_cmu + 0x140), bg_pll_mhz(*(volatile uint32_t *)(bg_cmu + 0x140)),
++	    *(volatile uint32_t *)(bg_cmu_g3d + 0x120), *(volatile uint32_t *)(bg_cmu_g3d + 0x1000));
++}
++
++/* Called with bg_mtx held, the slot stopped: a job failed soon after the clock went up. */
++static void
++bg_clock_fallback(void)
++{
++	if (bg_pll_raised && bg_jobs < 20000) {
++		bg_pll_raised = false;
++		bool ok = bg_pll_set(bg_pll_old);
++		printf("B1 CLK: a job failed at the raised clock: PLL_G3D back to %#x (%s)\n", bg_pll_old, ok ? "locked" : "NOT locked");
++	}
++}
++
+ static bool
+ bg_bringup(void)
+ {
+@@ -233,6 +362,7 @@ bg_bringup(void)
+ 		printf("B1 GPU: G3D domain off; not touching the GPU\n");
+ 		return false;
+ 	}
++	bg_clock_setup();
+ 	/* First GPU access: wait for a persistent-log flush (10 s) so a bus hang still leaves this line behind. */
+ 	printf("B1 GPU: about to read GPU_ID at %#x\n", BG_GPU_PA);
+ 	{
+@@ -557,6 +687,7 @@ herolte_gpu_submit(unsigned js, uint64_t jc, uint64_t *us)
+ 			/* Stop whatever is left on the slot, clear the MMU fault. */
+ 			wr(base + 0x20, 3);                 /* JS_COMMAND: HARD_STOP */
+ 			delay(1000);
++			bg_clock_fallback();
+ 			wr(MMU_INT_CLEAR, 0xffffffffu);
+ 			if (rd(MMU_INT_RAWSTAT) == 0 && (rd(AS0 + AS_STATUS) & 1) == 0) {
+ 				(void)bg_as_command(1);
