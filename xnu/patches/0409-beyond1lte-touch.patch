@@ -1,0 +1,415 @@
+BEYOND1LTE: sec_ts touchscreen on HSI2C10.
+
+Polled sec_ts (Y771) driver; command set, HSI2C sequence and event layout
+from malthiscode/ios-b1lte (BSD-2-Clause, Copyright (c) 2026, the B2L port
+authors). Sets the bus up (USI I2C mode, GPP1-4/5, 400 kHz) when S-Boot left
+it without timings. Touch maps over the full 1440x3040 panel to match the
+stretched framebuffer. Boot-arg b1touch=0 disables it.
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 58530dd..5e54941 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -108,6 +108,7 @@ bsd/dev/sweet_ufs.c			standard
+ bsd/dev/a5xelte_emmc.c			standard
+ bsd/dev/herolte_ufs.c			standard
+ bsd/dev/beyond1lte_keys.c		standard
++bsd/dev/beyond1lte_touch.c		standard
+ bsd/dev/herolte_touch.c			standard
+ bsd/dev/herolte_battery.c		standard
+ bsd/dev/herolte_gpu.c			standard
+diff --git a/bsd/dev/beyond1lte_touch.c b/bsd/dev/beyond1lte_touch.c
+new file mode 100644
+index 0000000..1288bc3
+--- /dev/null
++++ b/bsd/dev/beyond1lte_touch.c
+@@ -0,0 +1,349 @@
++/*
++ * BEYOND1LTE (Galaxy S10 SM-G973F, Exynos 9820) touchscreen: Samsung sec_ts
++ * (Y771) at 0x48 on HSI2C10 0x104B0000 (USI, pins GPP1-4/5 function 2).
++ * Polled every 10 ms in its own thread. Command set, HSI2C transfer sequence
++ * and event layout follow malthiscode/ios-b1lte (BSD-2-Clause, Copyright (c)
++ * 2026, the B2L port authors): drivers/input/B2LInput.cpp, B2LSecTsParser.c,
++ * boot/firmware/.../B2LTouchDxe. There UEFI powers the IC (S2MPS19 LDO19M
++ * tsp_io, LDO27M tsp_avdd) and sets the bus up; here S-Boot boots XNU
++ * directly, so if the controller has no timings it is set up here (USI mode
++ * I2C, pin mux, 400 kHz from the 200 MHz IPCLK). The supplies are not touched.
++ * Boot-arg b1touch=0 disables everything here.
++ */
++#if defined(ARM64_BOARD_CONFIG_BEYOND1LTE)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern void sweet_hid_touch(int finger, int down, int x, int y);
++void beyond1lte_touch_probe(void);
++
++#define BT_I2C_PA       0x104b0000u
++#define BT_USI_PA       0x10421000u     /* +0x1c: HSI2C10 USI mode */
++#define BT_GPP_PA       0x10430000u     /* GPP1: CON +0x20, DAT +0x24, PUD +0x28 */
++#define BT_FINGERS      10
++#define BT_EVENT        8
++#define BT_PANEL_W      1440
++#define BT_PANEL_H      3040
++
++static vm_offset_t bt_i2c, bt_usi, bt_gpp;
++static int bt_sleep;
++static unsigned bt_timeout_us = 100000, bt_fail_logs;
++static uint8_t bt_last_cmd;
++static bool bt_down[BT_FINGERS];
++static int bt_x[BT_FINGERS], bt_y[BT_FINGERS];
++
++static uint32_t
++r(unsigned off)
++{
++	uint32_t v = *(volatile uint32_t *)(bt_i2c + off);
++	__asm__ volatile ("dmb oshld" ::: "memory");
++	return v;
++}
++
++static void
++w(unsigned off, uint32_t v)
++{
++	*(volatile uint32_t *)(bt_i2c + off) = v;
++	__asm__ volatile ("dsb oshst" ::: "memory");
++}
++
++static uint64_t
++bt_us(void)
++{
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns / 1000;
++}
++
++static void
++bt_msleep(unsigned ms)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&bt_sleep, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static void
++bt_quiesce(void)
++{
++	w(0x20, 0);
++	w(0x24, r(0x24));
++	w(0x44, r(0x44) & ~(1u << 31));
++	w(0, r(0) & ~0xc0u);
++}
++
++static void
++bt_reset(void)
++{
++	w(0, r(0) | (1u << 31));
++	w(0, r(0) & ~(1u << 31));
++	w(0, 8);
++	w(8, 0x00ffffff);
++	w(0x40, r(0x40) | (1u << 31));
++}
++
++static bool
++bt_message(uint8_t *buf, unsigned n, bool read)
++{
++	if (!buf || !n || n > 256) {
++		return false;
++	}
++	const unsigned budget = (n > 8 && bt_timeout_us < 100000) ? 100000 : bt_timeout_us;
++	const uint64_t begin = bt_us();
++	w(0x48, r(0x48) & ~(1u << 31));
++	unsigned level = n < 8 ? n : 8;
++	w(4, 3u | (level << 4) | (level << 16));
++	w(0, (r(0) & ~0xc0u) | 8u | (read ? 0x40u : 0x80u));
++	w(0x40, r(0x40) | (1u << 31));
++	w(0x70, (r(0x70) & ~0xff0fffffu) | (0x48u << 10));
++	w(0x24, r(0x24));
++	w(0x20, 0x80);
++	w(0x44, (r(0x44) & ~0x8003ffffu) | 0x80020000u | (read ? 0x10000u : 0) | n);
++	unsigned at = 0;
++	while (bt_us() - begin < budget) {
++		unsigned before = at;
++		while (at < n && bt_us() - begin < budget) {
++			uint32_t fifo = r(0x30);
++			if (read) {
++				if (fifo & (1u << 24)) {
++					break;
++				}
++				buf[at++] = (uint8_t)r(0x38);
++			} else {
++				if ((fifo & 0x7f) >= 16) {
++					break;
++				}
++				w(0x34, buf[at++]);
++			}
++		}
++		if (at == n && (r(0x24) & 0x80) && (read || (r(0x30) & 0x100))) {
++			bt_quiesce();
++			return true;
++		}
++		if (at == before || at == n) {
++			delay(1);
++		}
++	}
++	if (at == n && (r(0x24) & 0x80) && (read || (r(0x30) & 0x100))) {
++		bt_quiesce();
++		return true;
++	}
++	if (bt_fail_logs++ < 12) {
++		printf("B1 TOUCH: cmd=0x%x read=%d bytes=%u done=%u ctrl=0x%x int=0x%x err=0x%x trans=0x%x fifo=0x%x\n",
++		    bt_last_cmd, read, n, at, r(0), r(0x24), r(0x2c), r(0x50), r(0x30));
++	}
++	bt_reset();
++	bt_quiesce();
++	return false;
++}
++
++static bool
++bt_write(uint8_t *data, unsigned n)
++{
++	bt_last_cmd = data[0];
++	bt_reset();
++	return bt_message(data, n, false);
++}
++
++static bool
++bt_command(uint8_t cmd, uint8_t *data, unsigned n)
++{
++	bt_last_cmd = cmd;
++	bt_reset();
++	return bt_message(&cmd, 1, false) && bt_message(data, n, true);
++}
++
++/* No timings: S-Boot left HSI2C10 alone. Same setup as Linux i2c-exynos5 +
++ * exynos-usi (v2) for 400 kHz on the 200 MHz IPCLK (DT default-clk). */
++static void
++bt_bus_setup(void)
++{
++	*(volatile uint32_t *)(bt_usi + 0x1c) = 0x4;            /* USI_V2 SW_CONF: I2C */
++	__asm__ volatile ("dsb osh" ::: "memory");
++	w(0xc4, r(0xc4) & ~1u);                                 /* USI_CON: release reset */
++	w(0xc8, (r(0xc8) & ~0x2u) | 0x4u);                      /* USI_OPTION: CLKSTOP_ON */
++	volatile uint32_t *con = (volatile uint32_t *)(bt_gpp + 0x20);
++	volatile uint32_t *pud = (volatile uint32_t *)(bt_gpp + 0x28);
++	*pud = *pud & ~0xff00u;                                 /* pins 4/5: no pulls */
++	*con = (*con & ~0x00ff0000u) | 0x00220000u;             /* pins 4/5: function 2 */
++	__asm__ volatile ("dsb osh" ::: "memory");
++	/* clk_cycle 490: t_scl_l/h 245, data 122, sr_release 490, div 0. */
++	w(0x60, 0xf5f5f500u);
++	w(0x64, 0x7a00f5f5u);
++	w(0x68, 0x000001eau);
++	w(0x6c, 0x7au);
++	bt_reset();
++}
++
++static bool
++bt_init(unsigned attempt)
++{
++	uint8_t boot = 0, integrity = 0, dev[5] = {0};
++	const char *stage = "device-id";
++	bool ok = false;
++
++	bt_timeout_us = 100000;
++	if (bt_command(0x22, dev, sizeof(dev))) {
++		stage = "integrity";
++		if (bt_command(0x21, &integrity, 1)) {
++			stage = "boot-status";
++			if (bt_command(0x55, &boot, 1) && boot == 0x20 && (integrity & 0x80)) {
++				uint8_t clear = 0x62, functions[3] = {0x30, 0x61, 0x00}, sense = 0x10;
++				stage = "clear-events";
++				if (bt_write(&clear, 1)) {
++					stage = "touch-functions";
++					if (bt_write(functions, 3)) {
++						stage = "sense-on";
++						if (bt_write(&sense, 1)) {
++							stage = "ready";
++							ok = true;
++						}
++					}
++				}
++			}
++		}
++	}
++	bt_timeout_us = 20000;
++	printf("B1 TOUCH INIT: attempt %u stage=%s boot=0x%x integrity=0x%x id=%02x%02x%02x%02x%02x\n",
++	    attempt, stage, boot, integrity, dev[0], dev[1], dev[2], dev[3], dev[4]);
++	bt_quiesce();
++	return ok;
++}
++
++static void
++bt_release_all(void)
++{
++	for (int f = 0; f < BT_FINGERS; f++) {
++		if (bt_down[f]) {
++			bt_down[f] = false;
++			sweet_hid_touch(f, 0, bt_x[f], bt_y[f]);
++		}
++	}
++}
++
++/* B2LSecTsParser.c layout: [0] action<<6 | id<<2 | eid, coordinates 12 bit. */
++static void
++bt_event(const uint8_t e[BT_EVENT], unsigned *lines)
++{
++	if ((e[0] & 3) != 0) {
++		return;
++	}
++	unsigned action = (e[0] >> 6) & 3, id = (e[0] >> 2) & 0xf;
++	unsigned type = ((e[6] >> 6) << 2) | (e[7] >> 6);
++	if (id == 0 || id > BT_FINGERS || action == 0) {
++		return;
++	}
++	if (type != 0 && type != 3 && type != 4 && action != 3) {
++		return;
++	}
++	int f = (int)id - 1;
++	unsigned rx = ((unsigned)e[1] << 4) | (e[3] >> 4);
++	unsigned ry = ((unsigned)e[2] << 4) | (e[3] & 0xf);
++	int x = (int)(rx * BT_PANEL_W / 4096u), y = (int)(ry * BT_PANEL_H / 4096u);
++	if (*lines < 48 && action != 2) {
++		(*lines)++;
++		printf("B1 TOUCH: id=%u action=%u raw=%u,%u -> %d,%d\n", id, action, rx, ry, x, y);
++	}
++	if (action == 3) {
++		if (bt_down[f]) {
++			bt_down[f] = false;
++			sweet_hid_touch(f, 0, bt_x[f], bt_y[f]);
++		}
++		return;
++	}
++	bt_down[f] = true;
++	bt_x[f] = x;
++	bt_y[f] = y;
++	sweet_hid_touch(f, 1, x, y);
++}
++
++static void
++bt_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	unsigned lines = 0, failures = 0, attempt = 0;
++	bool ready = false;
++
++	/* Let SpringBoard come up first; log the state, then wait for the
++	 * persistent log flush (10 s) before the first MMIO access. */
++	bt_msleep(20000);
++	printf("B1 TOUCH: probing HSI2C10 0x%x\n", BT_I2C_PA);
++	bt_msleep(11000);
++	printf("B1 TOUCH: usi=0x%x ctl=0x%x conf=0x%x fs1=0x%x fs2=0x%x fs3=0x%x usicon=0x%x gpp1 con=0x%x dat=0x%x pud=0x%x\n",
++	    *(volatile uint32_t *)(bt_usi + 0x1c), r(0), r(0x40), r(0x60), r(0x64), r(0x68), r(0xc4),
++	    *(volatile uint32_t *)(bt_gpp + 0x20), *(volatile uint32_t *)(bt_gpp + 0x24),
++	    *(volatile uint32_t *)(bt_gpp + 0x28));
++	if (r(0x60) == 0 || r(0x64) == 0 || (*(volatile uint32_t *)(bt_usi + 0x1c) & 7) != 4) {
++		bt_bus_setup();
++		printf("B1 TOUCH: bus set up: usi=0x%x fs1=0x%x usicon=0x%x gpp1 con=0x%x dat=0x%x\n",
++		    *(volatile uint32_t *)(bt_usi + 0x1c), r(0x60), r(0xc4),
++		    *(volatile uint32_t *)(bt_gpp + 0x20), *(volatile uint32_t *)(bt_gpp + 0x24));
++	}
++	for (;;) {
++		if (!ready) {
++			if (attempt >= 8) {
++				printf("B1 TOUCH: giving up after %u attempts\n", attempt);
++				return;
++			}
++			ready = bt_init(++attempt);
++			if (!ready) {
++				bt_msleep(1000);
++				continue;
++			}
++			failures = 0;
++		}
++		uint8_t ev[32][BT_EVENT];
++		bzero(ev, sizeof(ev));
++		bool ok = bt_command(0x60, ev[0], BT_EVENT);
++		if (ok && ev[0][0]) {
++			bt_event(ev[0], &lines);
++			unsigned count = ev[0][7] & 0x3f;
++			count = count < 31 ? count : 31;
++			if (count) {
++				ok = bt_command(0x61, ev[1], count * BT_EVENT);
++				for (unsigned i = 1; ok && i <= count; i++) {
++					bt_event(ev[i], &lines);
++				}
++			}
++		}
++		if (ok) {
++			failures = 0;
++		} else if (++failures >= 3) {
++			bt_release_all();
++			ready = false;
++			attempt = 0;
++			printf("B1 TOUCH: 3 transfer failures, re-init\n");
++		}
++		bt_msleep(10);
++	}
++}
++
++void
++beyond1lte_touch_probe(void)
++{
++	int enabled = 1;
++	thread_t thread;
++
++	PE_parse_boot_argn("b1touch", &enabled, sizeof(enabled));
++	if (!enabled) {
++		printf("B1 TOUCH: disabled\n");
++		return;
++	}
++	bt_i2c = ml_io_map(BT_I2C_PA, 0x1000);
++	bt_usi = ml_io_map(BT_USI_PA, 0x1000);
++	bt_gpp = ml_io_map(BT_GPP_PA, 0x1000);
++	if (!bt_i2c || !bt_usi || !bt_gpp) {
++		printf("B1 TOUCH: MMIO mapping failed\n");
++		return;
++	}
++	if (kernel_thread_start(bt_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_BEYOND1LTE */
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index 61aaef9..0f8618d 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -456,6 +456,18 @@ SweetHIDTouch::start(IOService *provider)
+ 			fLogicalW = (int)((uint64_t)lw * 2560 / lh);
+ 		}
+ 	}
++#if defined(ARM64_BOARD_CONFIG_BEYOND1LTE)
++	/* S10 1440x3040; the framebuffer stretches the canvas over the whole
++	 * panel unless sweetfb_center=1 (SweetFramebuffer.cpp, 0408). */
++	{
++		int center = 0;
++		PE_parse_boot_argn("sweetfb_center", &center, sizeof(center));
++		fPanelW = 1440;
++		fPanelH = 3040;
++		fLogicalW = (native || !center) ? 1440 : 1125;
++		fLogicalH = (native || !center) ? 3040 : 2436;
++	}
++#endif
+ #elif defined(ARM64_BOARD_CONFIG_A5XELTE)
+ 	fPanelW = fLogicalW = 1080;
+ 	fPanelH = fLogicalH = 1920;
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index 77a54f2..9844889 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -789,7 +789,11 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 	a5xelte_keys_init();
+ #endif
+ #if defined(ARM64_BOARD_CONFIG_BEYOND1LTE)
+-	/* No touch or GPU driver for the Exynos 9820 yet. */
++	/* sec_ts on HSI2C10 (bsd/dev/beyond1lte_touch.c); no GPU driver yet. */
++	{
++		extern void beyond1lte_touch_probe(void);
++		beyond1lte_touch_probe();
++	}
+ #elif defined(ARM64_BOARD_CONFIG_HEROLTE)
+ 	/* sec_ts on the Exynos 8890 HSI2C (bsd/dev/herolte_touch.c). */
+ 	extern void herolte_touch_probe(void);
