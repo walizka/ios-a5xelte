@@ -1,0 +1,82 @@
+HEROLTE: grow the root HFS+ volume over userdata at boot.
+
+The root image is 20 GiB; HFSIOC_RESIZE_VOLUME (hfs_extendfs) grows it once the
+root is writable, up to the partition end minus the log, the drop zone and
+64 MiB. Only grows; herogrow=0 skips it.
+
+diff --git a/bsd/dev/herolte_drop.c b/bsd/dev/herolte_drop.c
+index de59d2c..bfa5c02 100644
+--- a/bsd/dev/herolte_drop.c
++++ b/bsd/dev/herolte_drop.c
+@@ -29,6 +29,37 @@
+ #include <kern/clock.h>
+ #include <kern/thread.h>
+ #include <pexpert/pexpert.h>
++#include <sys/vnode_if.h>
++#include <sys/ioccom.h>
++
++uint64_t herolte_ufs_root_room(void);   /* herolte_ufs.c */
++#define HDROP_HFS_RESIZE _IOW('h', 2, u_int64_t)        /* HFSIOC_RESIZE_VOLUME */
++
++/*
++ * The root image is made at 20 GiB (tools/mkiosroot.sh); grow the HFS+ volume
++ * over the rest of userdata, short of the drop zone and the log at its end.
++ * Only ever grows. Boot-arg herogrow=0 skips it.
++ */
++static void
++hdrop_grow_root(void)
++{
++	int on = 1;
++	PE_parse_boot_argn("herogrow", &on, sizeof(on));
++	mount_t mp = vnode_mount(rootvnode);
++	struct vfsstatfs *sf = mp != NULL ? vfs_statfs(mp) : NULL;
++	if (!on || sf == NULL || strncmp(sf->f_fstypename, "hfs", 3) != 0) {
++		return;
++	}
++	uint64_t cur = (uint64_t)sf->f_blocks * sf->f_bsize;
++	uint64_t room = herolte_ufs_root_room() & ~(uint64_t)0xfffff;   /* whole MiB */
++	if (room <= cur + (1ULL << 30)) {
++		printf("HEROLTE GROW: root %llu MiB, room %llu MiB: nothing to do\n", cur >> 20, room >> 20);
++		return;
++	}
++	u_int64_t newsize = room;
++	int error = VNOP_IOCTL(rootvnode, HDROP_HFS_RESIZE, (caddr_t)&newsize, 0, vfs_context_kernel());
++	printf("HEROLTE GROW: root %llu MiB -> %llu MiB: %d\n", cur >> 20, room >> 20, error);
++}
+ 
+ extern vnode_t rootvnode;
+ extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
+@@ -218,6 +249,7 @@ hdrop_thread(__unused void *arg, __unused wait_result_t wr)
+ 		if (rootvnode != NULLVP && vnode_mount(rootvnode) != NULL &&
+ 		    !vfs_isrdonly(vnode_mount(rootvnode))) {
+ 			hdrop_install();
++			hdrop_grow_root();
+ 			return;
+ 		}
+ 		delay(100000);
+diff --git a/bsd/dev/herolte_ufs.c b/bsd/dev/herolte_ufs.c
+index aa9adae..649e24e 100644
+--- a/bsd/dev/herolte_ufs.c
++++ b/bsd/dev/herolte_ufs.c
+@@ -945,6 +945,21 @@ herolte_log_thread(__unused void *arg, __unused wait_result_t wr)
+  */
+ #define HEROLTE_LOG_BLOCKS      (1 + (4u << 20) / UFS_BLOCK)
+ int herolte_ufs_read_before_log(uint64_t back, uint32_t count, void *dst);
++uint64_t herolte_ufs_root_room(void);
++
++/*
++ * Bytes the root file system may grow to: the whole partition but the log,
++ * the drop zone before it (128 MiB, herolte_drop.c) and 64 MiB to spare.
++ */
++uint64_t
++herolte_ufs_root_room(void)
++{
++	uint64_t keep = HEROLTE_LOG_BLOCKS + 32768u + 16384u;
++	if (!su.ready || !su.writable || su.nblocks <= keep) {
++		return 0;
++	}
++	return (su.nblocks - keep) * UFS_BLOCK;
++}
+ 
+ int
+ herolte_ufs_read_before_log(uint64_t back, uint32_t count, void *dst)
