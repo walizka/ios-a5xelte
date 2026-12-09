@@ -1,0 +1,22 @@
+BEYOND1LTE: the scaler maps the whole panel.
+
+0420 panicked in scaledCopy (memmove, write fault): fPixels came from the
+logical-size default surface, so rows past 2436 were unmapped.
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 48b80b0..8e2bce7 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -475,7 +475,11 @@ AppleCLCD::start(IOService *provider)
+ 	 * present() skips the default one. */
+ 	if (fScaled) {
+ 		fSurface = sweet_surface_create_physical(fPhys, fLogicalW, fLogicalH, fRowBytes, SWEET_FB_FORMAT_BGRA);
+-		fPixels = fSurface != NULL ? fSurface->kernelAddress() : 0;
++		/* The scaler writes all fHeight rows: its mapping must cover the
++		 * whole panel, not the logical part (0420: write fault past row
++		 * 2436 once backboardd presented through the GPU). */
++		SweetSurface *panel = sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, SWEET_FB_FORMAT_BGRA);
++		fPixels = panel != NULL ? panel->kernelAddress() : 0;
+ 	} else
+ #endif
+ 	if (fScaled) {
