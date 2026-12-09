@@ -1,0 +1,65 @@
+BEYOND1LTE: log checkpoints before the first PMU/GPU and Speedy accesses.
+
+The 0412 boot froze seconds after backboardd got the EAGL shim, before any
+GPU or touch line reached the persistent log. Each first access to a block
+that can hang the bus now waits for a log flush after saying what comes next.
+
+diff --git a/bsd/dev/beyond1lte_gpu.c b/bsd/dev/beyond1lte_gpu.c
+index fd30010..bf4bce5 100644
+--- a/bsd/dev/beyond1lte_gpu.c
++++ b/bsd/dev/beyond1lte_gpu.c
+@@ -22,6 +22,8 @@
+ #include <sys/systm.h>
+ #include <kern/clock.h>
+ #include <kern/locks.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
+ #include <mach/mach_time.h>
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
+@@ -210,16 +212,32 @@ bg_bringup(void)
+ 		printf("B1 GPU: disabled (b1gpu=0)\n");
+ 		return false;
+ 	}
++	printf("B1 GPU: bring-up (first HeroGPU client); reading the PMU next\n");
++	{
++		uint64_t deadline;
++		clock_interval_to_deadline(11000, NSEC_PER_MSEC, &deadline);
++		(void)assert_wait_deadline(&bg_gpu_id, THREAD_UNINT, deadline);
++		thread_block(THREAD_CONTINUE_NULL);
++	}
+ 	vm_offset_t pmu = ml_io_map(BG_PMU_PA, 0x4000);
+ 	if (!pmu) {
+ 		return false;
+ 	}
+ 	uint32_t st = *(volatile uint32_t *)(pmu + BG_PMU_G3D_STATUS);
+-	printf("B1 GPU: G3D power domain status %#x\n", st);
++	printf("B1 GPU: G3D power domain configuration %#x status %#x\n",
++	    *(volatile uint32_t *)(pmu + BG_PMU_G3D_STATUS - 4), st);
+ 	if (!(st & 1)) {
+ 		printf("B1 GPU: G3D domain off; not touching the GPU\n");
+ 		return false;
+ 	}
++	/* First GPU access: wait for a persistent-log flush (10 s) so a bus hang still leaves this line behind. */
++	printf("B1 GPU: about to read GPU_ID at %#x\n", BG_GPU_PA);
++	{
++		uint64_t deadline;
++		clock_interval_to_deadline(11000, NSEC_PER_MSEC, &deadline);
++		(void)assert_wait_deadline(&bg_state, THREAD_UNINT, deadline);
++		thread_block(THREAD_CONTINUE_NULL);
++	}
+ 	bg_gpu = ml_io_map(BG_GPU_PA, 0x5000);
+ 	if (!bg_gpu) {
+ 		return false;
+diff --git a/bsd/dev/beyond1lte_touch.c b/bsd/dev/beyond1lte_touch.c
+index 1fef1d1..5cba9e8 100644
+--- a/bsd/dev/beyond1lte_touch.c
++++ b/bsd/dev/beyond1lte_touch.c
+@@ -275,6 +275,7 @@ bt_power_on(void)
+ 		return;
+ 	}
+ 	printf("B1 TOUCH PWR: speedy ctrl=0x%x fifo=0x%x status=0x%x\n", sr(0), sr(0x4), sr(0x104));
++	bt_msleep(11000);       /* a hang on the first Speedy transfer still leaves the line above */
+ 	if (!(sr(0) & 1)) {
+ 		printf("B1 TOUCH PWR: speedy not enabled; leaving it\n");
+ 		return;
