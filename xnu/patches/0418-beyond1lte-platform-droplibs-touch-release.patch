@@ -1,0 +1,71 @@
+BEYOND1LTE: drop-zone libraries as platform code; touch releases.
+
+0417: osmesa-test drew through Panfrost on the G76 (pixels OK), yet
+backboardd never opened HeroGPU: AMFI flags 0x23 let a failed insertion
+pass silently, and a non-platform library is refused in a platform
+process. Mark /var/herolte/lib/ signatures CS_PLATFORM_BINARY.
+
+Touch worked but taps acted as holds: 17 presses, 2 releases. Run the
+thread at priority 80, and lift a finger still held when it is pressed again.
+
+diff --git a/bsd/dev/beyond1lte_touch.c b/bsd/dev/beyond1lte_touch.c
+index ab25d58..8e708a3 100644
+--- a/bsd/dev/beyond1lte_touch.c
++++ b/bsd/dev/beyond1lte_touch.c
+@@ -18,6 +18,7 @@
+ #include <kern/sched_prim.h>
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
++extern kern_return_t kernel_thread_start_priority(thread_continue_t, void *, integer_t, thread_t *);
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern void sweet_hid_touch(int finger, int down, int x, int y);
+@@ -381,6 +382,12 @@ bt_event(const uint8_t e[BT_EVENT], unsigned *lines)
+ 		}
+ 		return;
+ 	}
++	if (action == 1 && bt_down[f]) {
++		/* A new press while we still hold this finger: its release was
++		 * lost (the panel drops events when this thread runs late). Lift
++		 * it first, or every tap turns into a drag from the last one. */
++		sweet_hid_touch(f, 0, bt_x[f], bt_y[f]);
++	}
+ 	bt_down[f] = true;
+ 	bt_x[f] = x;
+ 	bt_y[f] = y;
+@@ -466,7 +473,9 @@ beyond1lte_touch_probe(void)
+ 		printf("B1 TOUCH: MMIO mapping failed\n");
+ 		return;
+ 	}
+-	if (kernel_thread_start(bt_thread, NULL, &thread) == KERN_SUCCESS) {
++	/* Above user space: with the UI drawn by the CPU this thread ran late
++	 * and the panel's event FIFO overflowed, releases included. */
++	if (kernel_thread_start_priority(bt_thread, NULL, 80, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
+ }
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+index 3e8127e..ebde403 100644
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -267,6 +267,20 @@ sweet_amfi_vnode_check_signature(struct vnode *vp, __unused struct label *label,
+ 	*cs_flags |= CS_SIGNED;
+ 	if (mp != NULL && (vfs_flags(mp) & MNT_ROOTFS)) {
+ 		*cs_flags |= CS_PLATFORM_BINARY;
++	} else {
++		/*
++		 * The drop zone's libraries (/private/var/herolte/lib: the EAGL
++		 * bridge, Mesa, libdrm) go into backboardd and SpringBoard, which
++		 * are platform binaries: iOS 16's dyld refuses a non-platform
++		 * library there, and with AMFI's "insertion may fail" the shim is
++		 * silently left out. Treat them as platform code.
++		 */
++		char path[MAXPATHLEN];
++		int len = sizeof(path);
++		if (vn_getpath(vp, path, &len) == 0 && strstr(path, "/var/herolte/lib/") != NULL) {
++			*cs_flags |= CS_PLATFORM_BINARY;
++			printf("SWEET AMFI: %s treated as platform code\n", path);
++		}
+ 	}
+ 	if (cs_blob != cs_blob->csb_ro_addr && cs_blob->csb_entitlements == NULL) {
+ 		sweet_amfi_attach_entitlements(cs_blob);
