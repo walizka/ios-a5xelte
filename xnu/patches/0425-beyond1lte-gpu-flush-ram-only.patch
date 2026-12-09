@@ -1,0 +1,29 @@
+BEYOND1LTE GPU: flush only RAM pages before mapping.
+
+0424 panic: phystokv_range: illegal PA 0xca000000 -- backboardd now loads the
+shim and imports the panel surface, which is outside the physical aperture.
+
+diff --git a/bsd/dev/beyond1lte_gpu.c b/bsd/dev/beyond1lte_gpu.c
+index 199aa1c..47fc9ff 100644
+--- a/bsd/dev/beyond1lte_gpu.c
++++ b/bsd/dev/beyond1lte_gpu.c
+@@ -29,7 +29,8 @@
+ #include <pexpert/pexpert.h>
+ #include <vm/vm_kern.h>
+ extern uint64_t kvtophys(vm_offset_t va);
+-extern void flush_dcache64(addr64_t addr, unsigned count, int phys);   /* osfmk/arm/pmap/pmap.h, not exported to bsd/ */
++extern void flush_dcache64(addr64_t addr, unsigned count, int phys);
++extern boolean_t pmap_valid_address(uint64_t addr);   /* osfmk/arm/pmap/pmap.h, not exported to bsd/ */
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
+@@ -393,7 +394,8 @@ bg_set_locked(uint64_t va, const uint64_t *pages, unsigned n)
+ 			CleanPoC_DcacheRegion((vm_offset_t)&l2[l2i], 8);
+ 		}
+ 		volatile uint64_t *pte = &((volatile uint64_t *)bg_l3[l2i])[(a >> 12) & 0x1ff];
+-		if (pages) {
++		if (pages && pmap_valid_address((uint64_t)(pages[i] & PTE_ADDR))) {
++			/* Only RAM: the panel at 0xca000000 is not in the physical aperture (0424 panic). */
+ 			/* The GPU is not coherent: dirty lines from the buffer's zeroing
+ 			 * through the cacheable physmap would land over the client's
+ 			 * write-combined writes. Clean+invalidate before the GPU sees it. */
