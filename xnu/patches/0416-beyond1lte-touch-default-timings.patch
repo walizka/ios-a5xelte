@@ -1,0 +1,26 @@
+BEYOND1LTE: touch on the HSI2C reset-default timings.
+
+0415: with the computed 400 kHz timings no byte left the controller
+(trans 0x80001); on 0413 the defaults carried the whole init. Keep the
+defaults; the 100 ms budget, bus recovery and post sense-on wait stay.
+
+diff --git a/bsd/dev/beyond1lte_touch.c b/bsd/dev/beyond1lte_touch.c
+index 7c01368..ab25d58 100644
+--- a/bsd/dev/beyond1lte_touch.c
++++ b/bsd/dev/beyond1lte_touch.c
+@@ -216,12 +216,9 @@ bt_bus_setup(void)
+ 	*pud = *pud & ~0xff00u;                                 /* pins 4/5: no pulls */
+ 	*con = (*con & ~0x00ff0000u) | 0x00220000u;             /* pins 4/5: function 2 */
+ 	__asm__ volatile ("dsb osh" ::: "memory");
+-	/* clk_cycle 490: t_scl_l/h 245, data 122, sr_release 490, div 0. */
+-	w(0x60, 0xf5f5f500u);
+-	w(0x64, 0x7a00f5f5u);
+-	w(0x68, 0x000001eau);
+-	w(0x6c, 0x7au);
+-	bt_timed = true;
++	/* 0415: the 400 kHz values computed for a 200 MHz IPCLK stopped every
++	 * transfer; the reset defaults (fs1 0x180ff00) carried the init on 0413.
++	 * Keep the defaults. */
+ 	bt_reset();
+ }
+ 
