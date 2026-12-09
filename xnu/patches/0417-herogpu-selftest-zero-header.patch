@@ -1,0 +1,19 @@
+HeroGPU selftest: zero the job header first.
+
+The buffer is not cleared on allocation: dependency indices and next-job
+pointer held whatever was there (DATA_INVALID_FAULT 0x58 on the G76).
+
+diff --git a/iokit/Kernel/arm/HeroGPU.cpp b/iokit/Kernel/arm/HeroGPU.cpp
+index 9d0e4de..13b0909 100644
+--- a/iokit/Kernel/arm/HeroGPU.cpp
++++ b/iokit/Kernel/arm/HeroGPU.cpp
+@@ -545,6 +545,9 @@ herogpu_selftest(__unused void *arg, __unused wait_result_t wr)
+ 		herogpu_bo_free(&bo);
+ 		return;
+ 	}
++	for (unsigned i = 0; i < 0x40; i += 8) {
++		*(volatile uint64_t *)(job + i) = 0;    /* header: no dependencies, no next job */
++	}
+ 	job[16] = 1 | (2 << 1);                         /* 64-bit, WRITE_VALUE */
+ 	*(volatile uint16_t *)(job + 18) = 1;           /* index */
+ 	*(volatile uint64_t *)(job + 32) = bo.va + 0x100;
