@@ -1,0 +1,129 @@
+BEYOND1LTE: touch timings after every reset, I2C bus recovery; flush GPU buffers.
+
+0413 log: the sec_ts IC answered (id 53 45 37 71 00, boot 0x20) but the
+first 8-byte event read stopped after 4 bytes and the bus stayed stuck.
+The HSI2C soft reset before each transfer restores the default timings
+(fs1 read back 0x180ff00), so every transfer ran untimed. Re-apply them;
+on a failed transfer clock SCL nine times by GPIO. 100 ms after sense-on.
+
+GPU selftest: WRITE_VALUE job got DATA_INVALID_FAULT (0x58) with no MMU
+fault: the GPU read stale memory. Clean+invalidate each page by PA before
+it goes into the GPU page table.
+
+diff --git a/bsd/dev/beyond1lte_gpu.c b/bsd/dev/beyond1lte_gpu.c
+index bf4bce5..199aa1c 100644
+--- a/bsd/dev/beyond1lte_gpu.c
++++ b/bsd/dev/beyond1lte_gpu.c
+@@ -28,7 +28,8 @@
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
+ #include <vm/vm_kern.h>
+-extern uint64_t kvtophys(vm_offset_t va);   /* osfmk/arm/pmap/pmap.h, not exported to bsd/ */
++extern uint64_t kvtophys(vm_offset_t va);
++extern void flush_dcache64(addr64_t addr, unsigned count, int phys);   /* osfmk/arm/pmap/pmap.h, not exported to bsd/ */
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
+@@ -392,6 +393,12 @@ bg_set_locked(uint64_t va, const uint64_t *pages, unsigned n)
+ 			CleanPoC_DcacheRegion((vm_offset_t)&l2[l2i], 8);
+ 		}
+ 		volatile uint64_t *pte = &((volatile uint64_t *)bg_l3[l2i])[(a >> 12) & 0x1ff];
++		if (pages) {
++			/* The GPU is not coherent: dirty lines from the buffer's zeroing
++			 * through the cacheable physmap would land over the client's
++			 * write-combined writes. Clean+invalidate before the GPU sees it. */
++			flush_dcache64((addr64_t)(pages[i] & PTE_ADDR), 0x1000, TRUE);
++		}
+ 		*pte = pages ? ((pages[i] & PTE_ADDR) | PTE_AF | PTE_SH_INNER | PTE_AP_RW | PTE_VALID3) : 0;
+ 		CleanPoC_DcacheRegion((vm_offset_t)pte, 8);
+ 		(void)touched_lo;
+diff --git a/bsd/dev/beyond1lte_touch.c b/bsd/dev/beyond1lte_touch.c
+index 5cba9e8..7c01368 100644
+--- a/bsd/dev/beyond1lte_touch.c
++++ b/bsd/dev/beyond1lte_touch.c
+@@ -79,6 +79,10 @@ bt_quiesce(void)
+ 	w(0, r(0) & ~0xc0u);
+ }
+ 
++static bool bt_timed;
++
++/* HSI2C soft reset puts the timing registers back to their defaults
++ * (fs1 read back 0x180ff00 after setup): set them again every time. */
+ static void
+ bt_reset(void)
+ {
+@@ -86,9 +90,45 @@ bt_reset(void)
+ 	w(0, r(0) & ~(1u << 31));
+ 	w(0, 8);
+ 	w(8, 0x00ffffff);
++	if (bt_timed) {
++		/* clk_cycle 490: t_scl_l/h 245, data 122, sr_release 490, div 0. */
++		w(0x60, 0xf5f5f500u);
++		w(0x64, 0x7a00f5f5u);
++		w(0x68, 0x000001eau);
++		w(0x6c, 0x7au);
++	}
+ 	w(0x40, r(0x40) | (1u << 31));
+ }
+ 
++/* A slave left mid-byte holds SDA low: GPIO open-drain, nine SCL clocks
++ * (both pins in turn, the pin order is not known), STOP, back to HSI2C. */
++static void
++bt_bus_recover(void)
++{
++	volatile uint32_t *con = (volatile uint32_t *)(bt_gpp + 0x20);
++	volatile uint32_t *dat = (volatile uint32_t *)(bt_gpp + 0x24);
++	uint32_t saved = *con;
++	*dat = *dat & ~0x30u;
++	*con = saved & ~0x00ff0000u;                            /* both inputs: released */
++	__asm__ volatile ("dsb osh" ::: "memory");
++	delay(10);
++	for (unsigned pin = 5; pin >= 4; pin--) {
++		uint32_t field = 0xfu << (pin * 4), out = 1u << (pin * 4);
++		for (int i = 0; i < 9; i++) {
++			*con = (*con & ~field) | out;           /* drive low */
++			__asm__ volatile ("dsb osh" ::: "memory");
++			delay(5);
++			*con = *con & ~field;                   /* release */
++			__asm__ volatile ("dsb osh" ::: "memory");
++			delay(5);
++		}
++	}
++	uint32_t lines = *dat & 0x30u;
++	*con = saved;
++	__asm__ volatile ("dsb osh" ::: "memory");
++	printf("B1 TOUCH: bus recovery, lines now 0x%x\n", lines);
++}
++
+ static bool
+ bt_message(uint8_t *buf, unsigned n, bool read)
+ {
+@@ -141,6 +181,8 @@ bt_message(uint8_t *buf, unsigned n, bool read)
+ 	}
+ 	bt_reset();
+ 	bt_quiesce();
++	bt_bus_recover();
++	bt_reset();
+ 	return false;
+ }
+ 
+@@ -179,6 +221,7 @@ bt_bus_setup(void)
+ 	w(0x64, 0x7a00f5f5u);
+ 	w(0x68, 0x000001eau);
+ 	w(0x6c, 0x7au);
++	bt_timed = true;
+ 	bt_reset();
+ }
+ 
+@@ -210,7 +253,10 @@ bt_init(unsigned attempt)
+ 			}
+ 		}
+ 	}
+-	bt_timeout_us = 20000;
++	bt_timeout_us = 100000;
++	if (ok) {
++		bt_msleep(100);         /* sense on: let the IC calibrate before the first event read */
++	}
+ 	printf("B1 TOUCH INIT: attempt %u stage=%s boot=0x%x integrity=0x%x id=%02x%02x%02x%02x%02x\n",
+ 	    attempt, stage, boot, integrity, dev[0], dev[1], dev[2], dev[3], dev[4]);
+ 	bt_quiesce();
