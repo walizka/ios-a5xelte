@@ -1,0 +1,25 @@
+BEYOND1LTE: S10 CPU topology in SweetCPU.
+
+cpus=8 panicked with "unsupported topology cpu=4 mpidr=0x4": the check
+expected the S7 layout (Mongoose 0x0.. at logical 4). On the 9820 logical
+0..5 are MPIDR 0x0..0x5 and 6..7 are 0x100..0x101 (mkadt_beyond1lte.py).
+
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+index b269868..cc64422 100644
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -94,8 +94,14 @@ SweetCPU::start(IOService *provider)
+ #if defined(HEROLTE)
+ 	/* Logical 0..3 = A53 MPIDR 0x100..0x103 (boot cluster), 4..7 = Mongoose
+ 	 * MPIDR 0x0..0x3, the order of the ADT /cpus nodes (mkadt_herolte.py). */
++#if defined(ARM64_BOARD_CONFIG_BEYOND1LTE)
++	/* Exynos 9820 (mkadt_beyond1lte.py): logical 0..5 = A55/A75 MPIDR 0x0..0x5,
++	 * 6..7 = Mongoose M4 MPIDR 0x100..0x101. */
++	uint32_t expected_mpidr = cpu->cpu_id < 6 ? cpu->cpu_id : 0x100 + (cpu->cpu_id - 6);
++#else
+ 	uint32_t expected_mpidr = cpu->cpu_id < 4 ? A5XELTE_BOOT_MPIDR + cpu->cpu_id :
+ 	    cpu->cpu_id - 4;
++#endif
+ 	if (cpu->phys_id != expected_mpidr || topology->num_cpus > SWEET_SMP_MAX_CPUS) {
+ 		panic(CPU_PORT_NAME " CPU: unsupported topology cpu=%u mpidr=0x%x count=%u",
+ 		    cpu->cpu_id, cpu->phys_id, topology->num_cpus);
