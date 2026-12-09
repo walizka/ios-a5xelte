@@ -1,0 +1,96 @@
+BEYOND1LTE: kernel backtrace of sampled threads, last syscall number.
+
+The launchd thread spins in the kernel after its 7th syscall and the
+sampler hung walking its user stack. Print user pc/lr/sp/x16 from the
+saved state, a kernel fp backtrace from the switched-out context, and
+walk the user stack only with sweetsample_ubt=1.
+
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 6437ce3..7b86455 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -641,6 +641,10 @@ sleh_synchronous(arm_context_t *context, uint32_t esr, vm_offset_t far)
+ 		b1_uexc_last_far = far;
+ 		b1_uexc_last_pc = get_saved_state_pc(state);
+ 		b1_uexc_last_esr = esr;
++		if (class == ESR_EC_SVC_64) {
++			extern uint64_t b1_uexc_last_x16;
++			b1_uexc_last_x16 = get_saved_state_reg(state, 16);
++		}
+ 	}
+ #endif
+ 
+diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
+index 59b6220..97ce4ae 100644
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -93,6 +93,9 @@
+ #include <string.h>
+ 
+ #include <pexpert/pexpert.h>
++#if defined(ARM64_BOARD_CONFIG_BEYOND1LTE)
++#include <kern/thread_kernel_state.h>
++#endif
+ 
+ #include <os/log.h>
+ #include <os/system_event_log.h>
+@@ -1009,6 +1012,9 @@ void sweet_sample_task(const char *name, int pid, task_t task);
+ uint64_t b1_uexc_count[64];
+ uint64_t b1_uexc_last_far, b1_uexc_last_pc;
+ uint32_t b1_uexc_last_esr;
++uint64_t b1_uexc_last_x16;
++/* the user fp walk can block on the task's map (it hung once): off unless sweetsample_ubt=1 */
++static int b1_sample_no_ubt = 1;
+ #endif
+ 
+ void
+@@ -1034,8 +1040,12 @@ sweet_sample_task(const char *name, int pid, task_t task)
+ 				en += snprintf(ex + en, sizeof(ex) - en, " ec%02x:%llu", c, b1_uexc_count[c]);
+ 			}
+ 		}
+-		printf("%s | last esr 0x%x far 0x%llx pc 0x%llx\n", ex, b1_uexc_last_esr,
+-		    b1_uexc_last_far, b1_uexc_last_pc);
++		printf("%s | last esr 0x%x far 0x%llx pc 0x%llx svc x16 0x%llx\n", ex, b1_uexc_last_esr,
++		    b1_uexc_last_far, b1_uexc_last_pc, b1_uexc_last_x16);
++		int ubt = 0;
++		if (PE_parse_boot_argn("sweetsample_ubt", &ubt, sizeof(ubt)) && ubt) {
++			b1_sample_no_ubt = 0;
++		}
+ 	}
+ #endif
+ 
+@@ -1053,6 +1063,34 @@ sweet_sample_task(const char *name, int pid, task_t task)
+ 			    thread, thread->state, (unsigned long long)thread->wait_event, ss,
+ 			    (ss && is_saved_state64(ss)) ? "" : " (not 64)",
+ 			    ks ? get_saved_state_pc(ks) : 0ULL, ks ? get_saved_state_lr(ks) : 0ULL);
++			if (ss && is_saved_state64(ss)) {
++				printf("SMP %s user pc 0x%llx lr 0x%llx sp 0x%llx fp 0x%llx x16 0x%llx\n", name,
++				    get_saved_state_pc(ss), get_saved_state_lr(ss), get_saved_state_sp(ss),
++				    get_saved_state_fp(ss), get_saved_state_reg(ss, 16));
++			}
++			/* Kernel backtrace of a switched-out thread, from its saved callee context. */
++			if (thread != current_thread() && thread->machine.kstackptr) {
++				vm_offset_t top = thread->machine.kstackptr;
++				vm_offset_t bottom = round_page(top) - kernel_stack_size;
++				arm_kernel_saved_state_t *kss =
++				    &((thread_kernel_state_t)thread->machine.kstackptr)->machine.ss;
++				char kl[400];
++				int kn = snprintf(kl, sizeof(kl), "SMP %s kbt lr 0x%llx", name, kss->lr);
++				uint64_t kfp = kss->fp;
++				for (int i = 0; i < 24 && kfp >= bottom && kfp + 16 <= top && (kfp & 7) == 0 &&
++				    kn < (int)sizeof(kl) - 20; i++) {
++					uint64_t *fr = (uint64_t *)kfp;
++					kn += snprintf(kl + kn, sizeof(kl) - kn, " 0x%llx", fr[1]);
++					if (fr[0] <= kfp) {
++						break;
++					}
++					kfp = fr[0];
++				}
++				printf("%s\n", kl);
++			}
++			if (b1_sample_no_ubt) {
++				continue;
++			}
+ 		}
+ #endif
+ 		if (ss == NULL || !is_saved_state64(ss)) {
