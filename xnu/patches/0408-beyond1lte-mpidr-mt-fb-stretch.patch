@@ -1,0 +1,122 @@
+BEYOND1LTE: MT-aware MPIDR ids for SMP, full-panel framebuffer.
+
+cpus=4 timed out on CPU1: on the 9820 the A55/A75 set MPIDR.MT with the
+core in Aff1 (CPU1 = 0x81000100), so the reset vector matched CPU0's data.
+Normalize raw MPIDR to the ADT/PSCI ids (0..5, 0x100, 0x101) in the reset
+vector and ml_get_cpu_number_local/ml_get_cluster_number_local. Layout
+confirmed by malthiscode/ios-b1lte (BSD-2), b2l_cpu_affinity.h.
+
+The framebuffer stretches the 1125x2436 canvas to the 1440x3040 panel
+(scaledCopy) instead of centering it with bars; sweetfb_center=1 restores
+the old copy.
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 40dce37..48b80b0 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -443,6 +443,17 @@ AppleCLCD::start(IOService *provider)
+ 		PE_parse_boot_argn("sweetfb_gpu", &gpu, sizeof(gpu));
+ 		fGpu = gpu != 0;
+ 	}
++#if defined(ARM64_BOARD_CONFIG_BEYOND1LTE)
++	/* S10 1440x3040: stretch the 1125x2436 iPhone X canvas over the whole
++	 * panel (x1.28, x1.248) instead of centering it with bars.
++	 * sweetfb_center=1 keeps the centered, unscaled copy. */
++	int center = 0;
++	PE_parse_boot_argn("sweetfb_center", &center, sizeof(center));
++	if (!native && !center && !scale) {
++		fScaled = true;
++		fGpu = false;
++	}
++#endif
+ #elif !defined(ARM64_BOARD_CONFIG_A5XELTE)
+ 	if (!native && fWidth <= SWEET_FB_LOGICAL_W && fHeight <= SWEET_FB_LOGICAL_H) {
+ 		fLogicalW = SWEET_FB_LOGICAL_W;
+@@ -458,6 +469,15 @@ AppleCLCD::start(IOService *provider)
+ #if defined(ARM64_BOARD_CONFIG_HEROLTE)
+ 	/* Scaled, what CoreAnimation draws into the default surface must not land on the panel unscaled (a small copy of
+ 	 * the screen in its corner): the surface has its own memory, free in the first bank, and is presented like any other. */
++#if defined(ARM64_BOARD_CONFIG_BEYOND1LTE)
++	/* No free RAM at 0xa0000000 here: the default surface is the panel's
++	 * top-left part. CoreAnimation draws into its own surfaces (2, 3), and
++	 * present() skips the default one. */
++	if (fScaled) {
++		fSurface = sweet_surface_create_physical(fPhys, fLogicalW, fLogicalH, fRowBytes, SWEET_FB_FORMAT_BGRA);
++		fPixels = fSurface != NULL ? fSurface->kernelAddress() : 0;
++	} else
++#endif
+ 	if (fScaled) {
+ 		/* (0425) rows 256-byte aligned, as CoreAnimation's own display surfaces (3072 for 750): the scaler
+ 		 * keeps one row length for both */
+@@ -1102,7 +1122,11 @@ AppleCLCD::present(const uint8_t *rec)
+ 			    s ? s->pixelFormat : 0, s ? s->bytesPerRow : 0, sx, sy, get32(a, 8),
+ 			    get32(a, 12), dx, dy, w, h);
+ 		}
++#if defined(ARM64_BOARD_CONFIG_BEYOND1LTE)
++		if (s == NULL || s == fSurface) {
++#else
+ 		if (s == NULL || (s == fSurface && !fScaled)) {
++#endif
+ 			OSSafeReleaseNULL(s);
+ 			continue;
+ 		}
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index a1f2a91..c766461 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -1218,6 +1218,17 @@ ml_get_cpu_number(uint32_t phys_id)
+ 	return -1;
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_BEYOND1LTE)
++/* Raw MPIDR_EL1 -> ADT phys_id (see start.s): MT cores carry the core in Aff1. */
++static inline uint32_t
++b1_mpidr_phys_id(uint64_t mpidr)
++{
++	return (mpidr & (1ULL << 24)) ? (uint32_t)((mpidr >> 8) & 0xff) : (uint32_t)(mpidr & 0xffff);
++}
++#else
++#define b1_mpidr_phys_id(m) ((uint32_t)(m))
++#endif
++
+ int
+ ml_get_cluster_number(uint32_t phys_id)
+ {
+@@ -1239,7 +1250,7 @@ ml_get_cpu_number_local(void)
+ 
+ 	/* We identify the CPU based on the constant bits of MPIDR_EL1. */
+ 	MRS(mpidr_el1_value, "MPIDR_EL1");
+-	cpu_id = ml_get_cpu_number((uint32_t)mpidr_el1_value);
++	cpu_id = ml_get_cpu_number(b1_mpidr_phys_id(mpidr_el1_value));
+ 
+ 	assert(cpu_id <= (unsigned int)ml_get_max_cpu_number());
+ 
+@@ -1254,7 +1265,7 @@ ml_get_cluster_number_local()
+ 
+ 	/* We identify the cluster based on the constant bits of MPIDR_EL1. */
+ 	MRS(mpidr_el1_value, "MPIDR_EL1");
+-	cluster_id = ml_get_cluster_number((uint32_t)mpidr_el1_value);
++	cluster_id = ml_get_cluster_number(b1_mpidr_phys_id(mpidr_el1_value));
+ 
+ 	assert(cluster_id <= (unsigned int)ml_get_max_cluster_number());
+ 
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+index 00b0198..ec6f107 100644
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -143,7 +143,14 @@ LEXT(reset_vector)
+ 	adrp	x19, EXT(ResetHandlerData)@page			// Get address of the reset handler data
+ 	add		x19, x19, EXT(ResetHandlerData)@pageoff
+ 	mrs		x15, MPIDR_EL1						// Load MPIDR to get CPU number
+-#if HAS_CLUSTER || defined(SWEET)
++#if defined(ARM64_BOARD_CONFIG_BEYOND1LTE)
++	/* Exynos 9820: A55/A75 set MT, core in Aff1 (CPU1 = 0x81000100); the
++	 * M4 cores do not (0x100, 0x101). The ADT/PSCI ids are 0..5, 0x100, 0x101. */
++	and		x0, x15, #0xFFFF
++	tbz		x15, #24, Lb1_mpidr_done
++	ubfx	x0, x15, #8, #8
++Lb1_mpidr_done:
++#elif HAS_CLUSTER || defined(SWEET)
+ 	and		x0, x15, #0xFFFF					// Full Aff1:Aff0 (SWEET: core in Aff1)
+ #else
+ 	and		x0, x15, #0xFF						// CPU number is in MPIDR Affinity Level 0
