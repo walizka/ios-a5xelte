@@ -1,0 +1,38 @@
+BEYOND1LTE: keep PSTATE.PAN unchanged on exception entry (SCTLR_EL1.SPAN=1).
+
+launchd hung in _kernelrpc_mach_vm_allocate_trap: the sampler kernel
+backtrace showed arm_fast_fault and preemption returning into the trap again
+and again. The kernel is built without PAN, but the 9820 A55/A75 implement
+FEAT_PAN, and with SPAN=0 every trap from EL0 sets PAN, so copyout to user
+memory takes a permission fault forever. SPAN is RES1 on the S7 A53.
+
+diff --git a/osfmk/arm64/proc_reg.h b/osfmk/arm64/proc_reg.h
+index e01c124..ad77a27 100644
+--- a/osfmk/arm64/proc_reg.h
++++ b/osfmk/arm64/proc_reg.h
+@@ -651,12 +651,24 @@
+ #define SCTLR_JOP_KEYS_DEFAULT  0
+ #endif
+ 
++/*
++ * Without kernel PAN support, keep PSTATE.PAN unchanged on exception entry
++ * (SPAN=1). With SPAN=0 a FEAT_PAN core (Exynos 9820 A55/A75) sets PAN on
++ * every trap from EL0 and copyin/copyout fault forever in arm_fast_fault.
++ * SPAN is RES1 on cores without PAN, so this is a no-op there.
++ */
++#if __ARM_PAN_AVAILABLE__
++#define SCTLR_SPAN_DEFAULT 0
++#else
++#define SCTLR_SPAN_DEFAULT SCTLR_PAN_UNCHANGED
++#endif
++
+ #define SCTLR_EL1_DEFAULT \
+ 	(SCTLR_RESERVED | SCTLR_UCI_ENABLED | SCTLR_nTWE_WFE_ENABLED | SCTLR_DZE_ENABLED | \
+ 	 SCTLR_I_ENABLED | SCTLR_SED_DISABLED | SCTLR_CP15BEN_ENABLED |                    \
+ 	 SCTLR_SA0_ENABLED | SCTLR_SA_ENABLED | SCTLR_C_ENABLED | SCTLR_M_ENABLED |        \
+ 	 SCTLR_CSEH_DEFAULT | SCTLR_DSSBS_DEFAULT |                                        \
+-	 SCTLR_ROP_KEYS_DEFAULT | SCTLR_JOP_KEYS_DEFAULT)
++	 SCTLR_ROP_KEYS_DEFAULT | SCTLR_JOP_KEYS_DEFAULT | SCTLR_SPAN_DEFAULT)
+ 
+ /*
+  * Coprocessor Access Control Register (CPACR)
