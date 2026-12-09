@@ -1,0 +1,42 @@
+sweet_amfi: no strstr in the kernel; match the drop-zone path by hand.
+
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+index d776b7c..8d1b1f8 100644
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -35,7 +35,6 @@
+ #include <sys/systm.h>
+ #include <sys/ubc_internal.h>
+ #include <sys/vnode.h>
+-#include <string.h>
+ #include <security/mac_policy.h>
+ 
+ /* iokit/Kernel/arm/SweetEntitlements.cpp */
+@@ -257,6 +256,18 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_MIDDLE, sweet_amfi_register);
+  * platform binary. New signatures (ubc_cs_blob_add passes its writable copy;
+  * revalidation passes the read-only blob itself) get their entitlements here.
+  */
++static bool
++sweet_path_has(const char *path, const char *part)
++{
++	size_t n = strlen(part);
++	for (; *path != '\0'; path++) {
++		if (strncmp(path, part, n) == 0) {
++			return true;
++		}
++	}
++	return false;
++}
++
+ static int
+ sweet_amfi_vnode_check_signature(struct vnode *vp, __unused struct label *label,
+     __unused cpu_type_t cpu_type, struct cs_blob *cs_blob,
+@@ -278,7 +289,7 @@ sweet_amfi_vnode_check_signature(struct vnode *vp, __unused struct label *label,
+ 		 */
+ 		char path[MAXPATHLEN];
+ 		int len = sizeof(path);
+-		if (vn_getpath(vp, path, &len) == 0 && strstr(path, "/var/herolte/lib/") != NULL) {
++		if (vn_getpath(vp, path, &len) == 0 && sweet_path_has(path, "/var/herolte/lib/")) {
+ 			*cs_flags |= CS_PLATFORM_BINARY;
+ 			printf("SWEET AMFI: %s treated as platform code\n", path);
+ 		}
