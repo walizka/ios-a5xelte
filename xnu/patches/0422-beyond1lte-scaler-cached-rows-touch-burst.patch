@@ -1,0 +1,64 @@
+BEYOND1LTE: scaler never reads the panel; touch reads at most 8 events.
+
+0421: kernel_task 150-175% at ~16 swaps/s. The scaler copied repeated rows
+from the previous panel row, a read of write-combined memory. Rows are now
+built in a cached buffer and written with one memcpy each.
+
+Touch died after ~3 min: 0x61 reads of 248 bytes (31 events, the count
+taken from a non-coordinate event) stalled half way, then every retry.
+
+diff --git a/bsd/dev/beyond1lte_touch.c b/bsd/dev/beyond1lte_touch.c
+index 8e708a3..86ab043 100644
+--- a/bsd/dev/beyond1lte_touch.c
++++ b/bsd/dev/beyond1lte_touch.c
+@@ -434,8 +434,11 @@ bt_thread(__unused void *arg, __unused wait_result_t wr)
+ 		bool ok = bt_command(0x60, ev[0], BT_EVENT);
+ 		if (ok && ev[0][0]) {
+ 			bt_event(ev[0], &lines);
+-			unsigned count = ev[0][7] & 0x3f;
+-			count = count < 31 ? count : 31;
++			/* Left-event count only in a coordinate event; at most 7 more
++			 * (56 bytes, inside the 64-byte RX FIFO): 248-byte reads stalled
++			 * half way (0421) and the bus never came back. */
++			unsigned count = (ev[0][0] & 3) == 0 ? (ev[0][7] & 0x3f) : 0;
++			count = count < 7 ? count : 7;
+ 			if (count) {
+ 				ok = bt_command(0x61, ev[1], count * BT_EVENT);
+ 				for (unsigned i = 1; ok && i <= count; i++) {
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 8e2bce7..17b142f 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1066,22 +1066,25 @@ AppleCLCD::scaledCopy(uintptr_t src, uint32_t srcRowBytes, int32_t dx, int32_t d
+ 		int32_t c = (px0 + x) * (int32_t)fLogicalW / (int32_t)fWidth - dx;
+ 		column[x] = (uint16_t)(c < 0 ? 0 : (c >= w ? w - 1 : c));
+ 	}
++	/*
++	 * The panel is mapped write-combined: never read it back (the old
++	 * "copy the previous row" read uncached memory, ~1.5 cores of
++	 * kernel_task at 16 swaps/s), and write it only in whole rows. Build
++	 * each row in a cached buffer, then one memcpy per panel row.
++	 */
++	static uint32_t row[2048] __attribute__((aligned(64)));
+ 	int32_t previous = -1;
+-	uint32_t *prevRow = NULL;
+ 	for (int32_t py = py0; py < py1; py++) {
+ 		int32_t r = py * (int32_t)fLogicalH / (int32_t)fHeight - dy;
+ 		r = r < 0 ? 0 : (r >= h ? h - 1 : r);
+-		uint32_t *out = (uint32_t *)(fPixels + (uint64_t)py * fRowBytes + (uint64_t)px0 * 4);
+-		if (r == previous && prevRow != NULL) {
+-			memcpy(out, prevRow, (size_t)pw * 4);
+-		} else {
++		if (r != previous) {
+ 			const uint32_t *in = (const uint32_t *)(src + (uint64_t)r * srcRowBytes);
+ 			for (int32_t x = 0; x < pw; x++) {
+-				out[x] = in[column[x]];
++				row[x] = in[column[x]];
+ 			}
+ 			previous = r;
+ 		}
+-		prevRow = out;
++		memcpy((void *)(fPixels + (uint64_t)py * fRowBytes + (uint64_t)px0 * 4), row, (size_t)pw * 4);
+ 	}
+ 	return (uint64_t)pw * (uint64_t)(py1 - py0) * 4;
+ }
