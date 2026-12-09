@@ -1,0 +1,538 @@
+BEYOND1LTE: Mali-G76 behind HeroGPU.
+
+bsd/dev/beyond1lte_gpu.c implements the HeroGPU backend (up, reg, va_alloc,
+va_report, map, unmap, submit) for the S10's Mali-G76 MP12: reset and quirks,
+cores on, AS0 with AArch64 4K tables (35-bit VA), polled job slots. Register
+use follows malthiscode/ios-b1lte gpu/kernel/b2l_mali_core.c (APSL 2.0, from
+HakiOS/Scion) and Linux panfrost. The S7 T880 functions are renamed away on
+this board; THREAD_TLS_ALLOC is read from the GPU (v7). b1gpu=0 disables it.
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 5e54941..ae7b14a 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -109,6 +109,7 @@ bsd/dev/a5xelte_emmc.c			standard
+ bsd/dev/herolte_ufs.c			standard
+ bsd/dev/beyond1lte_keys.c		standard
+ bsd/dev/beyond1lte_touch.c		standard
++bsd/dev/beyond1lte_gpu.c		standard
+ bsd/dev/herolte_touch.c			standard
+ bsd/dev/herolte_battery.c		standard
+ bsd/dev/herolte_gpu.c			standard
+diff --git a/bsd/dev/beyond1lte_gpu.c b/bsd/dev/beyond1lte_gpu.c
+new file mode 100644
+index 0000000..157d904
+--- /dev/null
++++ b/bsd/dev/beyond1lte_gpu.c
+@@ -0,0 +1,474 @@
++/*
++ * BEYOND1LTE (Galaxy S10, Exynos 9820) Mali-G76 MP12 (Bifrost v7, job
++ * manager) behind the HeroGPU interface (iokit/Kernel/arm/HeroGPU.cpp):
++ * herolte_gpu_up/reg/va_alloc/va_report/map/unmap/submit, which on the S7
++ * drive its T880 (bsd/dev/herolte_gpu.c, renamed away on this board).
++ *
++ * Register use, reset quirks, AArch64 page tables and the job start follow
++ * malthiscode/ios-b1lte gpu/kernel/b2l_mali_core.c (from HakiOS/Scion,
++ * Apple Public Source License 2.0) and Linux panfrost:
++ *   - GPU at 0x18500000; pd-embedded_g3d status PMU 0x15860000 + 0x2104
++ *     bit 0. The domain, clock and supply are left as S-Boot set them: if it
++ *     is off, nothing is touched and the GPU stays unavailable.
++ *   - AS0: AArch64 stage-1 tables, 4 KiB pages, 35-bit GPU VA (walk from
++ *     level 1), every MEMATTR write-back (0x88); tables walked uncached and
++ *     cleaned to PoC by the CPU. Jobs flush and invalidate the GPU caches at
++ *     both ends (JS_CONFIG).
++ *   - Jobs are polled, one at a time, under one mutex.
++ * Boot-arg b1gpu=0 keeps the GPU off.
++ */
++#if defined(ARM64_BOARD_CONFIG_BEYOND1LTE)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/clock.h>
++#include <kern/locks.h>
++#include <mach/mach_time.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <vm/vm_kern.h>
++#include <arm/pmap/pmap.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
++extern void CleanPoC_DcacheRegion(vm_offset_t va, size_t length);
++
++bool herolte_gpu_up(void);
++uint32_t herolte_gpu_reg(uint32_t off);
++uint64_t herolte_gpu_va_alloc(uint64_t bytes);
++void herolte_gpu_va_report(void);
++bool herolte_gpu_map(uint64_t va, const uint64_t *pages, unsigned n);
++void herolte_gpu_unmap(uint64_t va, unsigned n);
++uint32_t herolte_gpu_submit(unsigned js, uint64_t jc, uint64_t *us);
++
++#define BG_GPU_PA           0x18500000u
++#define BG_PMU_PA           0x15860000u
++#define BG_PMU_G3D_STATUS   0x2104u
++
++#define GPU_ID              0x000
++#define MMU_FEATURES        0x014
++#define GPU_INT_RAWSTAT     0x020
++#define GPU_INT_CLEAR       0x024
++#define GPU_INT_MASK        0x028
++#define GPU_CMD             0x030
++#define GPU_STATUS          0x034
++#define SHADER_PRESENT      0x100
++#define TILER_PRESENT       0x110
++#define L2_PRESENT          0x120
++#define SHADER_READY        0x140
++#define TILER_READY         0x150
++#define L2_READY            0x160
++#define SHADER_PWRON        0x180
++#define TILER_PWRON         0x190
++#define L2_PWRON            0x1a0
++#define COHERENCY_ENABLE    0x304
++#define GPU_JM_CONFIG       0xf00
++#define GPU_SHADER_CONFIG   0xf04
++#define GPU_L2_MMU_CONFIG   0xf0c
++
++#define JOB_INT_RAWSTAT     0x1000
++#define JOB_INT_CLEAR       0x1004
++#define JOB_INT_MASK        0x1008
++#define JS_BASE(n)          (0x1800u + (n) * 0x80u)
++#define JS_STATUS           0x24
++#define JS_HEAD_NEXT_LO     0x40
++#define JS_HEAD_NEXT_HI     0x44
++#define JS_AFFINITY_NEXT_LO 0x50
++#define JS_AFFINITY_NEXT_HI 0x54
++#define JS_CONFIG_NEXT      0x58
++#define JS_COMMAND_NEXT     0x60
++#define JS_CONFIG           ((3u << 8) | (3u << 12) | (8u << 16))
++
++#define MMU_INT_RAWSTAT     0x2000
++#define MMU_INT_CLEAR       0x2004
++#define MMU_INT_MASK        0x2008
++#define AS0                 0x2400
++#define AS_TRANSTAB_LO      0x00
++#define AS_TRANSTAB_HI      0x04
++#define AS_MEMATTR_LO       0x08
++#define AS_MEMATTR_HI       0x0c
++#define AS_LOCKADDR_LO      0x10
++#define AS_LOCKADDR_HI      0x14
++#define AS_COMMAND          0x18
++#define AS_FAULTSTATUS      0x1c
++#define AS_FAULTADDR_LO     0x20
++#define AS_FAULTADDR_HI     0x24
++#define AS_STATUS           0x28
++#define AS_TRANSCFG_LO      0x30
++#define AS_TRANSCFG_HI      0x34
++
++#define PTE_VALID3          3ull
++#define PTE_AF              (1ull << 10)
++#define PTE_SH_INNER        (3ull << 8)
++#define PTE_AP_RW           (1ull << 6)
++#define PTE_ADDR            0x0000fffffffff000ull
++#define BG_VA_BITS          35u
++#define TRANSCFG            (6u | ((55u - BG_VA_BITS) << 6) | (1u << 24))  /* AArch64 4K, walk uncached */
++
++/* User VA: the S7's range and granule (HeroGPU does not care where). */
++#define BGU_VA_BASE         0x40000000ull
++#define BGU_VA_END          0x80000000ull
++#define BGU_CHUNK           0x10000ull
++#define BGU_CHUNKS          ((unsigned)((BGU_VA_END - BGU_VA_BASE) / BGU_CHUNK))
++#define BGU_L2_TABLES       ((unsigned)((BGU_VA_END - BGU_VA_BASE) >> 30))  /* 1 */
++
++static LCK_GRP_DECLARE(bg_grp, "beyond1lte_gpu");
++static LCK_MTX_DECLARE(bg_mtx, &bg_grp);
++static int bg_state;                    /* 0 not tried, 1 up, -1 failed */
++static vm_offset_t bg_gpu;
++static uint32_t bg_shader_mask, bg_gpu_id;
++static uint64_t bgu_used[BGU_CHUNKS / 64];
++/* Page tables: L1 root, one L2 for the 1 GiB of user VA, L3 tables on demand
++ * (index = VA[29:21] within it). Kernel pages, physically addressed. */
++static vm_offset_t bg_l1, bg_l2;
++static uint64_t bg_l1_pa, bg_l2_pa;
++static vm_offset_t bg_l3[512];
++static unsigned bg_l3_count;
++static uint64_t bg_jobs, bg_failures;
++
++static uint32_t
++rd(uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(bg_gpu + off);
++	__asm__ volatile ("dmb oshld" ::: "memory");
++	return v;
++}
++
++static void
++wr(uint32_t off, uint32_t v)
++{
++	__asm__ volatile ("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(bg_gpu + off) = v;
++	__asm__ volatile ("dsb osh" ::: "memory");
++}
++
++static bool
++wait_for(uint32_t off, uint32_t mask, uint32_t want, unsigned us)
++{
++	for (unsigned t = 0; t < us; t += 10) {
++		if ((rd(off) & mask) == want) {
++			return true;
++		}
++		delay(10);
++	}
++	return (rd(off) & mask) == want;
++}
++
++static vm_offset_t
++bg_page(uint64_t *pa)
++{
++	vm_offset_t va = 0;
++	if (kmem_alloc(kernel_map, &va, PAGE_SIZE, KMA_ZERO | KMA_KOBJECT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		return 0;
++	}
++	CleanPoC_DcacheRegion(va, PAGE_SIZE);
++	*pa = kvtophys(va);
++	return va;
++}
++
++/* A 4 KiB table inside a (16 KiB) kernel page: tables are handed out 4 at a time. */
++static vm_offset_t bg_tbl_page;
++static uint64_t bg_tbl_page_pa;
++static unsigned bg_tbl_used = 4;
++
++static vm_offset_t
++bg_table(uint64_t *pa)
++{
++	if (bg_tbl_used * 0x1000u >= PAGE_SIZE) {
++		bg_tbl_page = bg_page(&bg_tbl_page_pa);
++		if (!bg_tbl_page) {
++			return 0;
++		}
++		bg_tbl_used = 0;
++	}
++	*pa = bg_tbl_page_pa + bg_tbl_used * 0x1000u;
++	return bg_tbl_page + (bg_tbl_used++) * 0x1000u;
++}
++
++static bool
++bg_as_command(uint32_t cmd)
++{
++	(void)wait_for(AS0 + AS_STATUS, 1, 0, 100000);
++	wr(AS0 + AS_COMMAND, cmd);
++	return wait_for(AS0 + AS_STATUS, 1, 0, 100000);
++}
++
++static bool
++bg_mmu_flush(void)
++{
++	/* Lock the whole user VA (1 GiB: region size code 29), flush the walk caches. */
++	wr(AS0 + AS_LOCKADDR_LO, (uint32_t)BGU_VA_BASE | 29u);
++	wr(AS0 + AS_LOCKADDR_HI, (uint32_t)(BGU_VA_BASE >> 32));
++	return bg_as_command(2) && bg_as_command(4);
++}
++
++static bool
++bg_bringup(void)
++{
++	int enabled = 1;
++	PE_parse_boot_argn("b1gpu", &enabled, sizeof(enabled));
++	if (!enabled) {
++		printf("B1 GPU: disabled (b1gpu=0)\n");
++		return false;
++	}
++	vm_offset_t pmu = ml_io_map(BG_PMU_PA, 0x4000);
++	if (!pmu) {
++		return false;
++	}
++	uint32_t st = *(volatile uint32_t *)(pmu + BG_PMU_G3D_STATUS);
++	printf("B1 GPU: G3D power domain status %#x\n", st);
++	if (!(st & 1)) {
++		printf("B1 GPU: G3D domain off; not touching the GPU\n");
++		return false;
++	}
++	bg_gpu = ml_io_map(BG_GPU_PA, 0x5000);
++	if (!bg_gpu) {
++		return false;
++	}
++	bg_gpu_id = rd(GPU_ID);
++	bg_shader_mask = rd(SHADER_PRESENT);
++	printf("B1 GPU: GPU_ID %#x shaders %#x tiler %#x L2 %#x MMU_FEATURES %#x\n", bg_gpu_id, bg_shader_mask,
++	    rd(TILER_PRESENT), rd(L2_PRESENT), rd(MMU_FEATURES));
++	if (((bg_gpu_id >> 16) & 0xf00f) != 0x7001) {
++		printf("B1 GPU: not a Bifrost v7 GPU\n");
++		return false;
++	}
++	/* Reset, as panfrost_gpu_soft_reset(); then the G76 quirks (b2l_mali_core.c, B1L-0037). */
++	wr(GPU_INT_MASK, 0);
++	wr(JOB_INT_MASK, 0);
++	wr(MMU_INT_MASK, 0);
++	wr(GPU_INT_CLEAR, 0xffffffffu);
++	wr(GPU_CMD, 1);
++	if (!wait_for(GPU_INT_RAWSTAT, 1u << 8, 1u << 8, 100000)) {
++		wr(GPU_CMD, 2);
++		if (!wait_for(GPU_INT_RAWSTAT, 1u << 8, 1u << 8, 100000)) {
++			printf("B1 GPU: reset did not complete (raw %#x)\n", rd(GPU_INT_RAWSTAT));
++			return false;
++		}
++	}
++	wr(GPU_INT_CLEAR, 0xffffffffu);
++	wr(COHERENCY_ENABLE, 31);
++	wr(GPU_L2_MMU_CONFIG, rd(GPU_L2_MMU_CONFIG) & ~(0x3fu << 12));
++	wr(GPU_JM_CONFIG, rd(GPU_JM_CONFIG) | (0xfu << 16));
++	wr(GPU_SHADER_CONFIG, rd(GPU_SHADER_CONFIG) | (1u << 17));
++	uint32_t l2 = rd(L2_PRESENT), tiler = rd(TILER_PRESENT);
++	wr(L2_PWRON, l2);
++	bool ok = wait_for(L2_READY, l2, l2, 20000);
++	if (ok) {
++		wr(SHADER_PWRON, bg_shader_mask);
++		ok = wait_for(SHADER_READY, bg_shader_mask, bg_shader_mask, 20000);
++	}
++	if (ok) {
++		wr(TILER_PWRON, tiler);
++		ok = wait_for(TILER_READY, tiler, tiler, 20000);
++	}
++	printf("B1 GPU: cores %s: L2 %#x shaders %#x tiler %#x\n", ok ? "on" : "NOT on", rd(L2_READY),
++	    rd(SHADER_READY), rd(TILER_READY));
++	if (!ok) {
++		return false;
++	}
++	/* Address space 0. */
++	bg_l1 = bg_table(&bg_l1_pa);
++	bg_l2 = bg_table(&bg_l2_pa);
++	if (!bg_l1 || !bg_l2) {
++		return false;
++	}
++	((volatile uint64_t *)bg_l1)[(BGU_VA_BASE >> 30) & 0x1f] = bg_l2_pa | PTE_VALID3;
++	CleanPoC_DcacheRegion(bg_l1, 0x1000);
++	CleanPoC_DcacheRegion(bg_l2, 0x1000);
++	(void)wait_for(AS0 + AS_STATUS, 1, 0, 100000);
++	wr(AS0 + AS_TRANSTAB_LO, (uint32_t)bg_l1_pa);
++	wr(AS0 + AS_TRANSTAB_HI, (uint32_t)(bg_l1_pa >> 32));
++	wr(AS0 + AS_TRANSCFG_LO, TRANSCFG);
++	wr(AS0 + AS_TRANSCFG_HI, 0);
++	wr(AS0 + AS_MEMATTR_LO, 0x88888888u);
++	wr(AS0 + AS_MEMATTR_HI, 0x88888888u);
++	ok = bg_as_command(1);
++	printf("B1 GPU: AS0 TRANSTAB %#llx TRANSCFG %#x %s\n", bg_l1_pa, TRANSCFG, ok ? "up" : "update timed out");
++	return ok;
++}
++
++bool
++herolte_gpu_up(void)
++{
++	lck_mtx_lock(&bg_mtx);
++	if (bg_state == 0) {
++		bg_state = bg_bringup() ? 1 : -1;
++	}
++	bool ok = bg_state == 1;
++	lck_mtx_unlock(&bg_mtx);
++	return ok;
++}
++
++uint32_t
++herolte_gpu_reg(uint32_t off)
++{
++	if (bg_state != 1 || off >= 0x1000 || (off & 3)) {
++		return 0;
++	}
++	return rd(off);
++}
++
++uint64_t
++herolte_gpu_va_alloc(uint64_t bytes)
++{
++	unsigned n = (unsigned)((bytes + BGU_CHUNK - 1) / BGU_CHUNK);
++	uint64_t va = 0;
++	lck_mtx_lock(&bg_mtx);
++	if (bg_state == 1 && n != 0 && n <= BGU_CHUNKS) {
++		unsigned run = 0;
++		for (unsigned c = 0; c < BGU_CHUNKS; c++) {
++			if (bgu_used[c / 64] & (1ull << (c % 64))) {
++				run = 0;
++			} else if (++run == n) {
++				unsigned first = c + 1 - n;
++				for (unsigned k = first; k <= c; k++) {
++					bgu_used[k / 64] |= 1ull << (k % 64);
++				}
++				va = BGU_VA_BASE + first * BGU_CHUNK;
++				break;
++			}
++		}
++	}
++	lck_mtx_unlock(&bg_mtx);
++	return va;
++}
++
++void
++herolte_gpu_va_report(void)
++{
++	unsigned used = 0;
++	lck_mtx_lock(&bg_mtx);
++	for (unsigned c = 0; c < BGU_CHUNKS; c++) {
++		used += (bgu_used[c / 64] >> (c % 64)) & 1;
++	}
++	lck_mtx_unlock(&bg_mtx);
++	printf("B1 GPU: user VA %u of %u 64K chunks used, L3 tables %u, jobs %llu failed %llu\n", used, BGU_CHUNKS,
++	    bg_l3_count, bg_jobs, bg_failures);
++}
++
++static bool
++bg_set_locked(uint64_t va, const uint64_t *pages, unsigned n)
++{
++	volatile uint64_t *l2 = (volatile uint64_t *)bg_l2;
++	vm_offset_t touched_lo = ~(vm_offset_t)0, touched_hi = 0;
++	for (unsigned i = 0; i < n; i++) {
++		uint64_t a = va + (uint64_t)i * 0x1000;
++		if (a < BGU_VA_BASE || a >= BGU_VA_END) {
++			return false;
++		}
++		unsigned l2i = (unsigned)((a >> 21) & 0x1ff);
++		if (bg_l3[l2i] == 0) {
++			if (pages == NULL) {
++				continue;
++			}
++			uint64_t pa;
++			vm_offset_t t = bg_table(&pa);
++			if (!t) {
++				printf("B1 GPU: no memory for an L3 table\n");
++				return false;
++			}
++			CleanPoC_DcacheRegion(t, 0x1000);
++			bg_l3[l2i] = t;
++			bg_l3_count++;
++			l2[l2i] = pa | PTE_VALID3;
++			CleanPoC_DcacheRegion((vm_offset_t)&l2[l2i], 8);
++		}
++		volatile uint64_t *pte = &((volatile uint64_t *)bg_l3[l2i])[(a >> 12) & 0x1ff];
++		*pte = pages ? ((pages[i] & PTE_ADDR) | PTE_AF | PTE_SH_INNER | PTE_AP_RW | PTE_VALID3) : 0;
++		CleanPoC_DcacheRegion((vm_offset_t)pte, 8);
++		(void)touched_lo;
++		(void)touched_hi;
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++	return bg_mmu_flush();
++}
++
++bool
++herolte_gpu_map(uint64_t va, const uint64_t *pages, unsigned n)
++{
++	lck_mtx_lock(&bg_mtx);
++	bool ok = bg_state == 1 && bg_set_locked(va, pages, n);
++	lck_mtx_unlock(&bg_mtx);
++	return ok;
++}
++
++void
++herolte_gpu_unmap(uint64_t va, unsigned n)
++{
++	lck_mtx_lock(&bg_mtx);
++	if (bg_state == 1) {
++		(void)bg_set_locked(va, NULL, n);
++		if (va >= BGU_VA_BASE && va < BGU_VA_END && n) {
++			unsigned first = (unsigned)((va - BGU_VA_BASE) / BGU_CHUNK);
++			unsigned count = (unsigned)(((uint64_t)n * 0x1000 + BGU_CHUNK - 1) / BGU_CHUNK);
++			for (unsigned k = first; k < first + count && k < BGU_CHUNKS; k++) {
++				bgu_used[k / 64] &= ~(1ull << (k % 64));
++			}
++		}
++	}
++	lck_mtx_unlock(&bg_mtx);
++}
++
++/*
++ * The job chain at GPU VA jc on slot js (0 fragment, 1 the rest), all shader
++ * cores, waited for (1 s). 0 when it finished cleanly, else JS_STATUS (~0 if
++ * it never ran); *us = time taken.
++ */
++uint32_t
++herolte_gpu_submit(unsigned js, uint64_t jc, uint64_t *us)
++{
++	if (js > 1 || jc == 0) {
++		return ~0u;
++	}
++	lck_mtx_lock(&bg_mtx);
++	uint32_t status = ~0u;
++	if (bg_state == 1) {
++		uint64_t start = mach_absolute_time();
++		uint32_t base = JS_BASE(js), done = 1u << js, fail = 1u << (js + 16);
++		wr(JOB_INT_CLEAR, done | fail);
++		wr(base + JS_HEAD_NEXT_LO, (uint32_t)jc);
++		wr(base + JS_HEAD_NEXT_HI, (uint32_t)(jc >> 32));
++		wr(base + JS_AFFINITY_NEXT_LO, bg_shader_mask);
++		wr(base + JS_AFFINITY_NEXT_HI, 0);
++		wr(base + JS_CONFIG_NEXT, JS_CONFIG);
++		wr(base + JS_COMMAND_NEXT, 1);
++		bool finished = false;
++		for (unsigned t = 0; t < 1000000; t += 5) {
++			uint32_t raw = rd(JOB_INT_RAWSTAT);
++			if (raw & (done | fail)) {
++				finished = (raw & fail) == 0;
++				break;
++			}
++			delay(5);
++		}
++		bg_jobs++;
++		status = finished ? 0 : rd(base + JS_STATUS);
++		if (!finished) {
++			bg_failures++;
++			if (status == 0) {
++				status = ~0u;
++			}
++			if (bg_failures <= 32) {
++				printf("B1 GPU: job on JS%u at %#llx failed: status %#x raw %#x MMU %#x fault %#x at %#x%08x\n",
++				    js, jc, rd(base + JS_STATUS), rd(JOB_INT_RAWSTAT), rd(MMU_INT_RAWSTAT),
++				    rd(AS0 + AS_FAULTSTATUS), rd(AS0 + AS_FAULTADDR_HI), rd(AS0 + AS_FAULTADDR_LO));
++			}
++			/* Stop whatever is left on the slot, clear the MMU fault. */
++			wr(base + 0x20, 3);                 /* JS_COMMAND: HARD_STOP */
++			delay(1000);
++			wr(MMU_INT_CLEAR, 0xffffffffu);
++			if (rd(MMU_INT_RAWSTAT) == 0 && (rd(AS0 + AS_STATUS) & 1) == 0) {
++				(void)bg_as_command(1);
++			}
++		}
++		wr(JOB_INT_CLEAR, done | fail);
++		if (us) {
++			uint64_t ns;
++			absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
++			*us = ns / 1000;
++		}
++	}
++	lck_mtx_unlock(&bg_mtx);
++	return status;
++}
++#endif /* ARM64_BOARD_CONFIG_BEYOND1LTE */
+diff --git a/bsd/dev/herolte_gpu.c b/bsd/dev/herolte_gpu.c
+index db536a0..85e007b 100644
+--- a/bsd/dev/herolte_gpu.c
++++ b/bsd/dev/herolte_gpu.c
+@@ -12,6 +12,16 @@
+  * PMIC, 3-5 also run GPU jobs on one core (see the stage comment below).
+  */
+ #if defined(ARM64_BOARD_CONFIG_HEROLTE)
++#if defined(ARM64_BOARD_CONFIG_BEYOND1LTE)
++/* The S10's Mali-G76 is bsd/dev/beyond1lte_gpu.c: keep the T880 ones out of HeroGPU's way. */
++#define herolte_gpu_up          hg_t880_up
++#define herolte_gpu_reg         hg_t880_reg
++#define herolte_gpu_va_alloc    hg_t880_va_alloc
++#define herolte_gpu_va_report   hg_t880_va_report
++#define herolte_gpu_map         hg_t880_map
++#define herolte_gpu_unmap       hg_t880_unmap
++#define herolte_gpu_submit      hg_t880_submit
++#endif
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <kern/clock.h>
+diff --git a/iokit/Kernel/arm/HeroGPU.cpp b/iokit/Kernel/arm/HeroGPU.cpp
+index 9bb2ee5..eb8abef 100644
+--- a/iokit/Kernel/arm/HeroGPU.cpp
++++ b/iokit/Kernel/arm/HeroGPU.cpp
+@@ -109,7 +109,11 @@ herogpu_param(uint64_t param)
+ 	case 38:        /* NR_CORE_GROUPS: one L2 */
+ 		return 1;
+ 	case 39:        /* THREAD_TLS_ALLOC: none before v7 */
++#if defined(ARM64_BOARD_CONFIG_BEYOND1LTE)
++		return herolte_gpu_reg(0x310);  /* the S10's G76 is v7 */
++#else
+ 		return 0;
++#endif
+ 	case 40:        /* AFBC_FEATURES: v7+ only */
+ 		return 0;
+ 	}
