@@ -1,0 +1,64 @@
+beyond1lte 0433: touch read only when the IC interrupt line (GPA1-0) is low, like sec_ts
+
+diff --git a/bsd/dev/beyond1lte_touch.c b/bsd/dev/beyond1lte_touch.c
+index 71ed9c3..5a3c57c 100644
+--- a/bsd/dev/beyond1lte_touch.c
++++ b/bsd/dev/beyond1lte_touch.c
+@@ -33,6 +33,8 @@ void beyond1lte_touch_probe(void);
+ #define BT_PANEL_H      3040
+ 
+ static vm_offset_t bt_i2c, bt_usi, bt_gpp;
++static vm_offset_t bt_alive;               /* 0433: ALIVE pins, the IC interrupt line GPA1-0 */
++static unsigned bt_irq_seen, bt_idle_polls, bt_irq_told;
+ static int bt_sleep;
+ static unsigned bt_timeout_us = 100000, bt_fail_logs;
+ static uint8_t bt_last_cmd;
+@@ -429,6 +431,23 @@ bt_thread(__unused void *arg, __unused wait_result_t wr)
+ 			}
+ 			failures = 0;
+ 		}
++		/*
++		 * 0433: the IC is read only when it says it has events (its interrupt line, GPA1 pin 0, low; sec,irq_gpio
++		 * = <&gpa1 0 0> in the S10's DTS), like sec_ts. Polled blind every 10 ms it was read while scanning and a
++		 * read stopped half way now and then (done=3 of 8, 182 bus recoveries in boot ios23), and touch died.
++		 * With the line high: a read only every 300 ms, in case the line is not what it seems.
++		 */
++		if (bt_alive != 0) {
++			bool pending = (*(volatile uint32_t *)(bt_alive + 0x24) & 1u) == 0;
++			if (pending) {
++				bt_irq_seen++;
++			}
++			if (!pending && ++bt_idle_polls < 300) {
++				bt_msleep(1);
++				continue;
++			}
++			bt_idle_polls = 0;
++		}
+ 		uint8_t ev[32][BT_EVENT];
+ 		bzero(ev, sizeof(ev));
+ 		bool ok = bt_command(0x60, ev[0], BT_EVENT);
+@@ -463,7 +482,13 @@ bt_thread(__unused void *arg, __unused wait_result_t wr)
+ 			attempt = 0;
+ 			printf("B1 TOUCH: 3 transfer failures, re-init\n");
+ 		}
+-		bt_msleep(10);
++		bt_msleep(bt_alive != 0 ? 1 : 10);     /* (a line stuck low still leaves 1 ms between reads) */
++		if (bt_irq_told < 3 && bt_irq_seen >= 100) {
++			bt_irq_told++;
++			printf("B1 TOUCH: interrupt line seen low %u times (GPA1 con 0x%x dat 0x%x)\n", bt_irq_seen,
++			    *(volatile uint32_t *)(bt_alive + 0x20), *(volatile uint32_t *)(bt_alive + 0x24));
++			bt_irq_seen = 0;
++		}
+ 	}
+ }
+ 
+@@ -481,6 +506,9 @@ beyond1lte_touch_probe(void)
+ 	bt_i2c = ml_io_map(BT_I2C_PA, 0x1000);
+ 	bt_usi = ml_io_map(BT_USI_PA, 0x1000);
+ 	bt_gpp = ml_io_map(BT_GPP_PA, 0x1000);
++	int irq = 1;
++	PE_parse_boot_argn("b1touch_irq", &irq, sizeof(irq));
++	bt_alive = irq ? ml_io_map(0x15850000, 0x1000) : 0;     /* ALIVE pin controller: GPA1 at +0x20 */
+ 	if (!bt_i2c || !bt_usi || !bt_gpp) {
+ 		printf("B1 TOUCH: MMIO mapping failed\n");
+ 		return;
