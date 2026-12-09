@@ -1,0 +1,34 @@
+BEYOND1LTE: shim insertion failure is fatal in backboardd.
+
+0422: eagl_ca_test dlopen()ed the shim and drew with CARenderer on the
+G76 (PASS), but backboardd never loaded it and nothing said why: AMFI
+flag 0x20 lets dyld skip a failed insertion silently. Without it dyld
+terminates backboardd with the reason (logged as a crash); after
+HGL_MAX_LAUNCHES it runs stock. herogl_soft=1 keeps the old flags.
+
+diff --git a/bsd/dev/herolte_gl.c b/bsd/dev/herolte_gl.c
+index b13ea9c..afc0053 100644
+--- a/bsd/dev/herolte_gl.c
++++ b/bsd/dev/herolte_gl.c
+@@ -83,6 +83,21 @@ herolte_gl_dyld_flags(void)
+ 	if (!app && (hgl_pid < 0 || proc_selfpid() != hgl_pid) && (hgl_sb_pid < 0 || proc_selfpid() != hgl_sb_pid)) {
+ 		return log;
+ 	}
++#if defined(ARM64_BOARD_CONFIG_BEYOND1LTE)
++	/*
++	 * iOS 16 on the S10: backboardd ran without the shim and never said why
++	 * (a failed insertion is allowed, so dyld skips it in silence), while
++	 * the same library dlopen()ed in a test drew through CARenderer. Let
++	 * the failure be fatal for backboardd: dyld then terminates it with the
++	 * reason, the crash line carries it into the log, and the next launches
++	 * run stock (HGL_MAX_LAUNCHES). herogl_soft=1 restores the old flags.
++	 */
++	int soft = 0;
++	PE_parse_boot_argn("herogl_soft", &soft, sizeof(soft));
++	if (!soft && !app && hgl_pid >= 0 && proc_selfpid() == hgl_pid) {
++		return AMFI_DYLD_OUTPUT_ALLOW_AT_PATH | AMFI_DYLD_OUTPUT_ALLOW_PATH_VARS | log;
++	}
++#endif
+ 	return AMFI_DYLD_OUTPUT_ALLOW_AT_PATH | AMFI_DYLD_OUTPUT_ALLOW_PATH_VARS |
+ 	       AMFI_DYLD_OUTPUT_ALLOW_FAILED_LIBRARY_INSERTION | log;
+ }
