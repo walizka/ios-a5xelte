@@ -1,0 +1,79 @@
+BEYOND1LTE: default surface in its own RAM, presented scaled.
+
+0425: CoreAnimation drew through the GPU (backboardd ~90% instead of ~500%),
+but into the default surface, which was the panel's top-left part: an
+unscaled picture under the scaled one. It now has contiguous RAM of its
+own, a cached kernel view for the scaler (invalidated before each copy),
+and is presented like any other surface.
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 17b142f..2a52237 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -48,6 +48,7 @@ extern "C" uint64_t a5xelte_power_pressed_at;   /* bsd/dev/a5xelte_keys.c */
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOLocks.h>
+ #include <IOKit/IOWorkLoop.h>
++#include <IOKit/IOBufferMemoryDescriptor.h>
+ #include <IOKit/IOTimerEventSource.h>
+ #include <IOKit/system.h>
+ #include <pexpert/pexpert.h>
+@@ -60,6 +61,7 @@ extern "C" uint64_t a5xelte_power_pressed_at;   /* bsd/dev/a5xelte_keys.c */
+ static void sweet_fb_copy_init(void);
+ /* No CPU copies to the panel before this mach time (herolte_gpu.c). */
+ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern "C" void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
+ extern "C" uint64_t sweet_fb_hold_until;
+ uint64_t sweet_fb_hold_until;
+ /* Last surface copied full-screen to the panel (GPU copy test). */
+@@ -474,7 +476,28 @@ AppleCLCD::start(IOService *provider)
+ 	 * top-left part. CoreAnimation draws into its own surfaces (2, 3), and
+ 	 * present() skips the default one. */
+ 	if (fScaled) {
+-		fSurface = sweet_surface_create_physical(fPhys, fLogicalW, fLogicalH, fRowBytes, SWEET_FB_FORMAT_BGRA);
++		/*
++		 * 0425: with the GPU, backboardd imported the default surface and
++		 * drew into it -- the panel's top-left part -- so an unscaled copy
++		 * sat under the scaled one ("two screens"). Give it its own RAM,
++		 * rows 256-byte aligned like CoreAnimation's, and present it scaled.
++		 */
++		uint32_t defRow = (fLogicalW * 4 + 255) & ~255u;
++		IOBufferMemoryDescriptor *defMem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++		    kIODirectionInOut | kIOMemoryPhysicallyContiguous, (vm_size_t)defRow * fLogicalH, 0xFFFFFFFFFFFFF000ULL);
++		if (defMem != NULL) {
++			bzero(defMem->getBytesNoCopy(), (size_t)defRow * fLogicalH);
++			fSurface = sweet_surface_create_physical(defMem->getPhysicalAddress(), fLogicalW, fLogicalH, defRow,
++			    SWEET_FB_FORMAT_BGRA);      /* defMem stays allocated for good */
++			if (fSurface != NULL && fSurface->kernelMap == NULL) {
++				/* The scaler reads it: a cached kernel view (a write-combined read
++				 * costs ~1.5 cores), invalidated before each copy (the GPU and the
++				 * clients write it through their own mappings). */
++				fSurface->kernelMap = fSurface->memory->map(kIOMapDefaultCache);
++			}
++		} else {
++			fSurface = sweet_surface_create_physical(fPhys, fLogicalW, fLogicalH, fRowBytes, SWEET_FB_FORMAT_BGRA);
++		}
+ 		/* The scaler writes all fHeight rows: its mapping must cover the
+ 		 * whole panel, not the logical part (0420: write fault past row
+ 		 * 2436 once backboardd presented through the GPU). */
+@@ -1130,7 +1153,7 @@ AppleCLCD::present(const uint8_t *rec)
+ 			    get32(a, 12), dx, dy, w, h);
+ 		}
+ #if defined(ARM64_BOARD_CONFIG_BEYOND1LTE)
+-		if (s == NULL || s == fSurface) {
++		if (s == NULL || (s == fSurface && s->kernelAddress() == fPixels)) {
+ #else
+ 		if (s == NULL || (s == fSurface && !fScaled)) {
+ #endif
+@@ -1206,6 +1229,11 @@ AppleCLCD::present(const uint8_t *rec)
+ 			notefe_zc_off();
+ 			herolte_fb_primary();   /* the CPU writes the first buffer: shown first (herofb2) */
+ 		}
++#endif
++#if defined(ARM64_BOARD_CONFIG_BEYOND1LTE)
++		if (src != 0 && s == fSurface) {
++			FlushPoC_DcacheRegion((vm_offset_t)src, (size_t)s->bytesPerRow * s->height);
++		}
+ #endif
+ 		if (src != 0 && bpe == 4 && fScaled) {
+ 			copied += scaledCopy(src + s->offset + (uint64_t)sy * s->bytesPerRow + (uint64_t)sx * 4,
