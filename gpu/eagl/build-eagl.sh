@@ -63,7 +63,7 @@ $CC -O2 -Wall -dynamiclib -o "$OUT/lib/libherosb.dylib" "$HERE/src/herosb.c" -in
 
 $CC -O2 -Wall -dynamiclib -o "$OUT/lib/libheroapp.dylib" "$HERE/src/heroapp.c" -install_name @rpath/libheroapp.dylib \
   -framework Foundation -framework UIKit -framework CoreGraphics -framework ImageIO -framework IOSurface \
-  -lobjc -L "$OUT/lib" -ldrm.2 -Wl,-rpath,/private/var/herolte/lib
+  -framework VideoToolbox -framework CoreMedia -lobjc -L "$OUT/lib" -ldrm.2 -Wl,-rpath,/private/var/herolte/lib
 
 # The front camera's capture device in mediaserverd (gpu/camera, from the Note FE port's gracerlte/camera, after the S9
 # port's camera_device.c/camera_isp.c, MIT: LICENSE.HakiOS), loaded by libheroapp with the drop zone's cam.media = 1.

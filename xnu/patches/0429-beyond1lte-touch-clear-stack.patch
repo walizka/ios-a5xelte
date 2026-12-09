@@ -1,0 +1,44 @@
+BEYOND1LTE: touch clears the IC event stack after a failed read; flush only swapped rows.
+
+The left-event read (0x61) stalled now and then and the events stayed on the
+IC: every poll after failed the same way and touch died. Like sec_ts, clear
+the event stack (0x62) and lift every finger. And the default surface flush
+covers only the rows a swap reads, not all 11 MB.
+
+diff --git a/bsd/dev/beyond1lte_touch.c b/bsd/dev/beyond1lte_touch.c
+index 86ab043..71ed9c3 100644
+--- a/bsd/dev/beyond1lte_touch.c
++++ b/bsd/dev/beyond1lte_touch.c
+@@ -444,6 +444,15 @@ bt_thread(__unused void *arg, __unused wait_result_t wr)
+ 				for (unsigned i = 1; ok && i <= count; i++) {
+ 					bt_event(ev[i], &lines);
+ 				}
++				if (!ok) {
++					/* 0427: this read stalled now and then and the left events
++					 * stayed on the IC, so every poll after failed the same way
++					 * and touch died. Like Samsung's sec_ts: clear the event
++					 * stack (0x62) and lift every finger. */
++					uint8_t clear = 0x62;
++					bt_release_all();
++					ok = bt_write(&clear, 1);
++				}
+ 			}
+ 		}
+ 		if (ok) {
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 2a52237..e758347 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1231,8 +1231,10 @@ AppleCLCD::present(const uint8_t *rec)
+ 		}
+ #endif
+ #if defined(ARM64_BOARD_CONFIG_BEYOND1LTE)
+-		if (src != 0 && s == fSurface) {
+-			FlushPoC_DcacheRegion((vm_offset_t)src, (size_t)s->bytesPerRow * s->height);
++		if (src != 0 && s == fSurface && h > 0 && sy >= 0 && (uint32_t)(sy + h) <= s->height) {
++			/* only the rows this swap reads */
++			FlushPoC_DcacheRegion((vm_offset_t)(src + s->offset + (uint64_t)sy * s->bytesPerRow),
++			    (size_t)s->bytesPerRow * (size_t)h);
+ 		}
+ #endif
+ 		if (src != 0 && bpe == 4 && fScaled) {

@@ -165,6 +165,77 @@ preview_for_view(id self, SEL command, id view)
 #include <pthread.h>
 #include <unistd.h>
 
+#include <VideoToolbox/VideoToolbox.h>
+
+/*
+ * Galaxy S10 port: this phone has no HEVC decoder in hardware either, and CollectionsPoster's HEIC came out as black
+ * '420f' tiles (the default wallpaper black, the clock drawn over it). ImageIO's own decode of the same file, with no
+ * options, gives the right pixels (census above). So every process that has this library is told there is no hardware
+ * decoder: VideoToolbox's question answers no, its sessions are made with the hardware decoder off, and ImageIO is asked
+ * not to use hardware acceleration.
+ */
+#define HERO_INTERPOSE(replacement, original) \
+   __attribute__((used)) static const struct { const void *with; const void *what; } hero_interpose_##original \
+   __attribute__((section("__DATA,__interpose"))) = { (const void *)&replacement, (const void *)&original }
+
+static Boolean
+hero_vt_hw_supported(CMVideoCodecType codec)
+{
+   (void)codec;
+   return false;
+}
+HERO_INTERPOSE(hero_vt_hw_supported, VTIsHardwareDecodeSupported);
+
+static OSStatus
+hero_vt_session_create(CFAllocatorRef allocator, CMVideoFormatDescriptionRef format, CFDictionaryRef specification,
+                       CFDictionaryRef attributes, const VTDecompressionOutputCallbackRecord *callback,
+                       VTDecompressionSessionRef *session)
+{
+   CFMutableDictionaryRef soft = specification ? CFDictionaryCreateMutableCopy(NULL, 0, specification)
+      : CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+   if (soft != NULL) {
+      CFDictionarySetValue(soft, kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder, kCFBooleanFalse);
+      CFDictionarySetValue(soft, kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder, kCFBooleanFalse);
+   }
+   OSStatus status = VTDecompressionSessionCreate(allocator, format, soft ? soft : specification, attributes, callback, session);
+   if (soft != NULL)
+      CFRelease(soft);
+   return status;
+}
+HERO_INTERPOSE(hero_vt_session_create, VTDecompressionSessionCreate);
+
+static CFDictionaryRef
+hero_no_hw_options(CFDictionaryRef options)
+{
+   CFMutableDictionaryRef copy = options ? CFDictionaryCreateMutableCopy(NULL, 0, options)
+      : CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+   if (copy != NULL)
+      CFDictionarySetValue(copy, CFSTR("kCGImageSourceUseHardwareAcceleration"), kCFBooleanFalse);
+   return copy;
+}
+
+static CGImageRef
+hero_image_at_index(CGImageSourceRef source, size_t index, CFDictionaryRef options)
+{
+   CFDictionaryRef soft = hero_no_hw_options(options);
+   CGImageRef image = CGImageSourceCreateImageAtIndex(source, index, soft ? soft : options);
+   if (soft != NULL)
+      CFRelease(soft);
+   return image;
+}
+HERO_INTERPOSE(hero_image_at_index, CGImageSourceCreateImageAtIndex);
+
+static CGImageRef
+hero_thumbnail_at_index(CGImageSourceRef source, size_t index, CFDictionaryRef options)
+{
+   CFDictionaryRef soft = hero_no_hw_options(options);
+   CGImageRef image = CGImageSourceCreateThumbnailAtIndex(source, index, soft ? soft : options);
+   if (soft != NULL)
+      CFRelease(soft);
+   return image;
+}
+HERO_INTERPOSE(hero_thumbnail_at_index, CGImageSourceCreateThumbnailAtIndex);
+
 #define CLOWNFISH_HEIC "/Library/Wallpaper/Collections/Clownfish~iphone.wallpaperCollection/Wallpapers/" \
    "7420.Clownfish-375w-812h@3x~iphone.wallpaper/7420.Clownfish_Background-375w-812h@3x~iphone.ca/assets/Background.HEIC"
 
