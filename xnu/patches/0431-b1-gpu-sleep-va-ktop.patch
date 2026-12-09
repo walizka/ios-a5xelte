@@ -1,0 +1,346 @@
+beyond1lte 0431: GPU jobs waited for by sleeping, not spinning; GPU VA 3 GiB; kernel thread top, CPU and GPU clocks
+
+diff --git a/bsd/dev/beyond1lte_gpu.c b/bsd/dev/beyond1lte_gpu.c
+index 47fc9ff..4f43e8f 100644
+--- a/bsd/dev/beyond1lte_gpu.c
++++ b/bsd/dev/beyond1lte_gpu.c
+@@ -35,6 +35,7 @@ extern boolean_t pmap_valid_address(uint64_t addr);   /* osfmk/arm/pmap/pmap.h,
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
+ extern void CleanPoC_DcacheRegion(vm_offset_t va, size_t length);
++extern int get_preemption_level(void);
+ 
+ bool herolte_gpu_up(void);
+ uint32_t herolte_gpu_reg(uint32_t off);
+@@ -110,10 +111,10 @@ uint32_t herolte_gpu_submit(unsigned js, uint64_t jc, uint64_t *us);
+ 
+ /* User VA: the S7's range and granule (HeroGPU does not care where). */
+ #define BGU_VA_BASE         0x40000000ull
+-#define BGU_VA_END          0x80000000ull
++#define BGU_VA_END          0x100000000ull     /* 0431: 3 GiB (1 GiB ran out: 43 MB buffers refused, boot ios22) */
+ #define BGU_CHUNK           0x10000ull
+ #define BGU_CHUNKS          ((unsigned)((BGU_VA_END - BGU_VA_BASE) / BGU_CHUNK))
+-#define BGU_L2_TABLES       ((unsigned)((BGU_VA_END - BGU_VA_BASE) >> 30))  /* 1 */
++#define BGU_L2_TABLES       ((unsigned)((BGU_VA_END - BGU_VA_BASE) >> 30))  /* 3 */
+ 
+ static LCK_GRP_DECLARE(bg_grp, "beyond1lte_gpu");
+ static LCK_MTX_DECLARE(bg_mtx, &bg_grp);
+@@ -123,9 +124,9 @@ static uint32_t bg_shader_mask, bg_gpu_id;
+ static uint64_t bgu_used[BGU_CHUNKS / 64];
+ /* Page tables: L1 root, one L2 for the 1 GiB of user VA, L3 tables on demand
+  * (index = VA[29:21] within it). Kernel pages, physically addressed. */
+-static vm_offset_t bg_l1, bg_l2;
+-static uint64_t bg_l1_pa, bg_l2_pa;
+-static vm_offset_t bg_l3[512];
++static vm_offset_t bg_l1, bg_l2[BGU_L2_TABLES];
++static uint64_t bg_l1_pa, bg_l2_pa[BGU_L2_TABLES];
++static vm_offset_t bg_l3[512 * BGU_L2_TABLES];
+ static unsigned bg_l3_count;
+ static uint64_t bg_jobs, bg_failures;
+ 
+@@ -199,9 +200,9 @@ bg_as_command(uint32_t cmd)
+ static bool
+ bg_mmu_flush(void)
+ {
+-	/* Lock the whole user VA (1 GiB: region size code 29), flush the walk caches. */
+-	wr(AS0 + AS_LOCKADDR_LO, (uint32_t)BGU_VA_BASE | 29u);
+-	wr(AS0 + AS_LOCKADDR_HI, (uint32_t)(BGU_VA_BASE >> 32));
++	/* Lock the whole user VA (inside the 4 GiB at 0: region size code 31), flush the walk caches. */
++	wr(AS0 + AS_LOCKADDR_LO, 31u);
++	wr(AS0 + AS_LOCKADDR_HI, 0);
+ 	return bg_as_command(2) && bg_as_command(4);
+ }
+ 
+@@ -288,13 +289,18 @@ bg_bringup(void)
+ 	}
+ 	/* Address space 0. */
+ 	bg_l1 = bg_table(&bg_l1_pa);
+-	bg_l2 = bg_table(&bg_l2_pa);
+-	if (!bg_l1 || !bg_l2) {
++	if (!bg_l1) {
+ 		return false;
+ 	}
+-	((volatile uint64_t *)bg_l1)[(BGU_VA_BASE >> 30) & 0x1f] = bg_l2_pa | PTE_VALID3;
++	for (unsigned g = 0; g < BGU_L2_TABLES; g++) {
++		bg_l2[g] = bg_table(&bg_l2_pa[g]);
++		if (!bg_l2[g]) {
++			return false;
++		}
++		((volatile uint64_t *)bg_l1)[((BGU_VA_BASE >> 30) + g) & 0x1f] = bg_l2_pa[g] | PTE_VALID3;
++		CleanPoC_DcacheRegion(bg_l2[g], 0x1000);
++	}
+ 	CleanPoC_DcacheRegion(bg_l1, 0x1000);
+-	CleanPoC_DcacheRegion(bg_l2, 0x1000);
+ 	(void)wait_for(AS0 + AS_STATUS, 1, 0, 100000);
+ 	wr(AS0 + AS_TRANSTAB_LO, (uint32_t)bg_l1_pa);
+ 	wr(AS0 + AS_TRANSTAB_HI, (uint32_t)(bg_l1_pa >> 32));
+@@ -369,14 +375,14 @@ herolte_gpu_va_report(void)
+ static bool
+ bg_set_locked(uint64_t va, const uint64_t *pages, unsigned n)
+ {
+-	volatile uint64_t *l2 = (volatile uint64_t *)bg_l2;
+ 	vm_offset_t touched_lo = ~(vm_offset_t)0, touched_hi = 0;
+ 	for (unsigned i = 0; i < n; i++) {
+ 		uint64_t a = va + (uint64_t)i * 0x1000;
+ 		if (a < BGU_VA_BASE || a >= BGU_VA_END) {
+ 			return false;
+ 		}
+-		unsigned l2i = (unsigned)((a >> 21) & 0x1ff);
++		unsigned l2i = (unsigned)((a - BGU_VA_BASE) >> 21);     /* 0 .. 512 * BGU_L2_TABLES - 1 */
++		volatile uint64_t *l2 = (volatile uint64_t *)bg_l2[l2i / 512];
+ 		if (bg_l3[l2i] == 0) {
+ 			if (pages == NULL) {
+ 				continue;
+@@ -390,8 +396,8 @@ bg_set_locked(uint64_t va, const uint64_t *pages, unsigned n)
+ 			CleanPoC_DcacheRegion(t, 0x1000);
+ 			bg_l3[l2i] = t;
+ 			bg_l3_count++;
+-			l2[l2i] = pa | PTE_VALID3;
+-			CleanPoC_DcacheRegion((vm_offset_t)&l2[l2i], 8);
++			l2[l2i % 512] = pa | PTE_VALID3;
++			CleanPoC_DcacheRegion((vm_offset_t)&l2[l2i % 512], 8);
+ 		}
+ 		volatile uint64_t *pte = &((volatile uint64_t *)bg_l3[l2i])[(a >> 12) & 0x1ff];
+ 		if (pages && pmap_valid_address((uint64_t)(pages[i] & PTE_ADDR))) {
+@@ -436,6 +442,51 @@ herolte_gpu_unmap(uint64_t va, unsigned n)
+ 	lck_mtx_unlock(&bg_mtx);
+ }
+ 
++/*
++ * 0431: what clock S-Boot left the GPU at (nothing here sets it) and how busy it is: the GPU's cycle counter
++ * (GPU_COMMAND 5 starts it, CYCLE_COUNT at 0x90) against the time, every 10 s while jobs run.
++ */
++#define GPU_CYCLE_LO        0x090
++#define GPU_CYCLE_HI        0x094
++static uint64_t bg_clk_t0, bg_clk_c0, bg_clk_busy;
++
++static uint64_t
++bg_cycles(void)
++{
++	uint32_t hi, lo;
++	do {
++		hi = rd(GPU_CYCLE_HI);
++		lo = rd(GPU_CYCLE_LO);
++	} while (hi != rd(GPU_CYCLE_HI));
++	return ((uint64_t)hi << 32) | lo;
++}
++
++static void
++bg_clock_report(uint64_t busy)
++{
++	uint64_t now = mach_absolute_time(), ns = 0, busy_ns = 0;
++
++	bg_clk_busy += busy;
++	if (bg_clk_t0 == 0) {
++		wr(GPU_CMD, 5);                         /* CYCLE_COUNT_START */
++		bg_clk_t0 = now;
++		bg_clk_c0 = bg_cycles();
++		bg_clk_busy = 0;
++		return;
++	}
++	absolutetime_to_nanoseconds(now - bg_clk_t0, &ns);
++	if (ns < 10ull * NSEC_PER_SEC) {
++		return;
++	}
++	uint64_t c = bg_cycles();
++	absolutetime_to_nanoseconds(bg_clk_busy, &busy_ns);
++	printf("B1 GPU: clock %llu MHz (cycle counter), jobs waited for %llu%% of the time, %llu jobs\n",
++	    c > bg_clk_c0 ? (c - bg_clk_c0) * 1000ull / ns : 0, busy_ns * 100ull / ns, bg_jobs);
++	bg_clk_t0 = now;
++	bg_clk_c0 = c;
++	bg_clk_busy = 0;
++}
++
+ /*
+  * The job chain at GPU VA jc on slot js (0 fragment, 1 the rest), all shader
+  * cores, waited for (1 s). 0 when it finished cleanly, else JS_STATUS (~0 if
+@@ -459,16 +510,39 @@ herolte_gpu_submit(unsigned js, uint64_t jc, uint64_t *us)
+ 		wr(base + JS_AFFINITY_NEXT_HI, 0);
+ 		wr(base + JS_CONFIG_NEXT, JS_CONFIG);
+ 		wr(base + JS_COMMAND_NEXT, 1);
++		/*
++		 * 0431: this waited by spinning (delay(5)) for the whole job, a core per frame being drawn and the lock
++		 * held. Now 30 us of spinning (short jobs), then sleeps of 100 us: the core is free while the GPU works.
++		 */
+ 		bool finished = false;
+-		for (unsigned t = 0; t < 1000000; t += 5) {
++		uint64_t spin_end, sleep_step, give_up;
++		nanoseconds_to_absolutetime(30 * NSEC_PER_USEC, &spin_end);
++		nanoseconds_to_absolutetime(100 * NSEC_PER_USEC, &sleep_step);
++		nanoseconds_to_absolutetime(1000 * NSEC_PER_MSEC, &give_up);
++		spin_end += start;
++		give_up += start;
++		bool can_sleep = ml_get_interrupts_enabled() && !ml_at_interrupt_context() && get_preemption_level() == 0;
++		for (;;) {
+ 			uint32_t raw = rd(JOB_INT_RAWSTAT);
+ 			if (raw & (done | fail)) {
+ 				finished = (raw & fail) == 0;
+ 				break;
+ 			}
+-			delay(5);
++			uint64_t now = mach_absolute_time();
++			if (now >= give_up) {
++				break;
++			}
++			if (can_sleep && now >= spin_end) {
++				if (assert_wait_deadline_with_leeway((event_t)&bg_jobs, THREAD_UNINT, TIMEOUT_URGENCY_SYS_CRITICAL,
++				    now + sleep_step, 0) == THREAD_WAITING) {
++					thread_block(THREAD_CONTINUE_NULL);
++				}
++			} else {
++				delay(2);
++			}
+ 		}
+ 		bg_jobs++;
++		bg_clock_report(mach_absolute_time() - start);
+ 		status = finished ? 0 : rd(base + JS_STATUS);
+ 		if (!finished) {
+ 			bg_failures++;
+diff --git a/bsd/dev/sweet_sample.c b/bsd/dev/sweet_sample.c
+index 02bab38..5dbbcb9 100644
+--- a/bsd/dev/sweet_sample.c
++++ b/bsd/dev/sweet_sample.c
+@@ -177,6 +177,11 @@ sweet_top_proc(proc_t p, __unused void *arg)
+ 	return PROC_RETURNED;
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_BEYOND1LTE)
++extern void b1_ktop(void);              /* osfmk/kern/exception.c (0431) */
++extern void b1_cpu_mhz(void);
++#endif
++
+ static void
+ sweet_top_thread(__unused void *arg, __unused wait_result_t wr)
+ {
+@@ -214,6 +219,12 @@ sweet_top_thread(__unused void *arg, __unused wait_result_t wr)
+ 		uint64_t tns = 0;
+ 		absolutetime_to_nanoseconds(total, &tns);
+ 		printf("%s | all %llu%% of 800%%\n", line, tns / 50000000ull);
++#if defined(ARM64_BOARD_CONFIG_BEYOND1LTE)
++		b1_ktop();
++		if (sweet_top_gen == 12 || sweet_top_gen == 60) {
++			b1_cpu_mhz();
++		}
++#endif
+ 	}
+ }
+ 
+diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
+index 20c5380..8d73e0a 100644
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -1204,3 +1204,114 @@ sys_perf_notify(thread_t thread, int pid)
+ 
+ 	return ret;
+ }
++
++#if defined(ARM64_BOARD_CONFIG_BEYOND1LTE)
++/*
++ * 0431: kernel_task took 140-180% of a core with nothing copied by the framebuffer (boot ios22). Which kernel threads:
++ * every TOP interval the five busiest, with name, continuation and the lr they last switched out at.
++ * And the clocks S-Boot left the cores at (nothing sets them): a dependent-add loop timed on each CPU.
++ */
++extern uint64_t recount_thread_time_mach(struct thread *thread);
++void b1_ktop(void);
++void b1_cpu_mhz(void);
++
++#define B1_KT_N 384
++static struct { thread_t t; uint64_t last; } b1_kt_old[B1_KT_N], b1_kt_new[B1_KT_N];
++static unsigned b1_kt_old_n;
++
++void
++b1_ktop(void)
++{
++	static struct { thread_t t; uint64_t d; } top[5];
++	unsigned n = 0;
++	thread_t thread;
++	uint64_t total = 0;
++
++	bzero(top, sizeof(top));
++	task_lock(kernel_task);
++	queue_iterate(&kernel_task->threads, thread, thread_t, task_threads) {
++		if (n == B1_KT_N) {
++			break;
++		}
++		uint64_t now = recount_thread_time_mach(thread);
++		uint64_t d = 0;
++		for (unsigned i = 0; i < b1_kt_old_n; i++) {
++			if (b1_kt_old[i].t == thread) {
++				d = now > b1_kt_old[i].last ? now - b1_kt_old[i].last : 0;
++				break;
++			}
++		}
++		b1_kt_new[n].t = thread;
++		b1_kt_new[n].last = now;
++		n++;
++		if (thread->state & TH_IDLE) {
++			continue;
++		}
++		total += d;
++		for (unsigned k = 0; k < 5; k++) {
++			if (d > top[k].d) {
++				for (unsigned m = 4; m > k; m--) {
++					top[m] = top[m - 1];
++				}
++				top[k].t = thread;
++				top[k].d = d;
++				break;
++			}
++		}
++	}
++	for (unsigned k = 0; k < 5 && top[k].d != 0; k++) {
++		char name[MAXTHREADNAMESIZE];
++		uint64_t ns = 0, lr = 0;
++		thread_t t = top[k].t;
++
++		name[0] = '\0';
++		thread_get_thread_name(t, name);
++		absolutetime_to_nanoseconds(top[k].d, &ns);
++		if (t != current_thread() && t->machine.kstackptr) {
++			lr = ((thread_kernel_state_t)t->machine.kstackptr)->machine.ss.lr;
++		}
++		printf("KTOP %u: %llu%% '%s' cont 0x%llx lr 0x%llx pri %d state 0x%x\n", k, ns / 50000000ull, name,
++		    (uint64_t)(uintptr_t)t->continuation, lr, t->sched_pri, t->state);
++	}
++	task_unlock(kernel_task);
++	uint64_t tns = 0;
++	absolutetime_to_nanoseconds(total, &tns);
++	printf("KTOP: kernel threads %u, busy (no idle) %llu%%, slide 0x%llx\n", n, tns / 50000000ull, (uint64_t)vm_kernel_slide);
++	memcpy(b1_kt_old, b1_kt_new, sizeof(b1_kt_new[0]) * n);
++	b1_kt_old_n = n;
++}
++
++void
++b1_cpu_mhz(void)
++{
++	char line[200];
++	int len = snprintf(line, sizeof(line), "B1 CPU: MHz by core:");
++	for (int cpu = 0; cpu < 8; cpu++) {
++		processor_t p = cpu_to_processor(cpu);
++		if (p == PROCESSOR_NULL) {
++			continue;
++		}
++		(void)thread_bind(p);
++		thread_block(THREAD_CONTINUE_NULL);
++		uint64_t best = ~0ull;
++		for (int round = 0; round < 3; round++) {
++			uint64_t x = round + 1;
++			uint64_t t0 = mach_absolute_time();
++			for (unsigned i = 0; i < 2000000; i++) {
++				__asm__ volatile ("add %0, %0, #1\n\tadd %0, %0, #1\n\tadd %0, %0, #1\n\tadd %0, %0, #1" : "+r"(x));
++			}
++			uint64_t t1 = mach_absolute_time();
++			if (t1 - t0 < best) {
++				best = t1 - t0;
++			}
++		}
++		uint64_t ns = 0;
++		absolutetime_to_nanoseconds(best, &ns);
++		/* 8M dependent adds plus the loop's own (overlapped): ~1 cycle each */
++		len += snprintf(line + len, sizeof(line) - len, " %d:%llu", cpu, ns ? 8000000ull * 1000ull / ns : 0);
++	}
++	(void)thread_bind(PROCESSOR_NULL);
++	thread_block(THREAD_CONTINUE_NULL);
++	printf("%s\n", line);
++}
++#endif /* ARM64_BOARD_CONFIG_BEYOND1LTE */
