@@ -1,0 +1,52 @@
+beyond1lte 0432: kern.sweetfb_swapids, the surfaces whole frames are shown from, for GPU scaling
+
+diff --git a/bsd/dev/herolte_drop.c b/bsd/dev/herolte_drop.c
+index 7a617bf..4ce8934 100644
+--- a/bsd/dev/herolte_drop.c
++++ b/bsd/dev/herolte_drop.c
+@@ -43,6 +43,12 @@ SYSCTL_UINT(_kern, OID_AUTO, sweetfb_panel, CTLFLAG_RD | CTLFLAG_LOCKED, &sweetf
+     "panel surface for GPU scaling (0: none)");
+ SYSCTL_UINT(_kern, OID_AUTO, sweetfb_gpuscaled, CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, &sweetfb_gpu_scaled, 0,
+     "whole frames are scaled onto the panel by the GPU");
++/* 0432: the surfaces whole frames were last shown from (SweetFramebuffer present): the GPU scales only these onto the
++ * panel, not every screen-sized picture (0430 put PosterBoard's off-screen wallpaper snapshots on the screen). */
++extern uint32_t sweetfb_swap_ids[4];
++uint32_t sweetfb_swap_ids[4];
++SYSCTL_OPAQUE(_kern, OID_AUTO, sweetfb_swapids, CTLFLAG_RD | CTLFLAG_LOCKED, sweetfb_swap_ids, sizeof(sweetfb_swap_ids), "IU",
++    "surfaces whole frames were shown from");
+ 
+ uint64_t herolte_ufs_root_room(void);   /* herolte_ufs.c */
+ #define HDROP_HFS_RESIZE _IOW('h', 2, u_int64_t)        /* HFSIOC_RESIZE_VOLUME */
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 4914b08..3302439 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -62,7 +62,8 @@ static void sweet_fb_copy_init(void);
+ /* No CPU copies to the panel before this mach time (herolte_gpu.c). */
+ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern "C" void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
+-extern "C" uint32_t sweetfb_panel_id, sweetfb_gpu_scaled;      /* herolte_drop.c: kern.sweetfb_panel, kern.sweetfb_gpuscaled */
++extern "C" uint32_t sweetfb_panel_id, sweetfb_gpu_scaled;
++extern "C" uint32_t sweetfb_swap_ids[4];     /* herolte_drop.c: kern.sweetfb_swapids (0432) */      /* herolte_drop.c: kern.sweetfb_panel, kern.sweetfb_gpuscaled */
+ extern "C" uint64_t sweet_fb_hold_until;
+ uint64_t sweet_fb_hold_until;
+ /* Last surface copied full-screen to the panel (GPU copy test). */
+@@ -1239,6 +1240,18 @@ AppleCLCD::present(const uint8_t *rec)
+ 		}
+ #endif
+ #if defined(ARM64_BOARD_CONFIG_BEYOND1LTE)
++		/* 0432: the surfaces whole frames come from, for the GPU scaling (the last four different ones) */
++		if (src != 0 && fScaled && sweetfb_panel_id != 0 && dx == 0 && dy == 0 && sx == 0 && sy == 0 &&
++		    w == (int32_t)fLogicalW && h == (int32_t)fLogicalH) {
++			bool known = false;
++			for (unsigned k = 0; k < 4; k++) {
++				known = known || sweetfb_swap_ids[k] == s->id;
++			}
++			if (!known) {
++				static unsigned next;
++				sweetfb_swap_ids[next++ & 3] = s->id;
++			}
++		}
+ 		/* 0430: a whole frame the GPU has already scaled onto the panel: nothing to copy */
+ 		if (src != 0 && fScaled && sweetfb_gpu_scaled != 0 && sweetfb_panel_id != 0 && dx == 0 && dy == 0 &&
+ 		    sx == 0 && sy == 0 && w == (int32_t)fLogicalW && h == (int32_t)fLogicalH) {

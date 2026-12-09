@@ -1237,6 +1237,37 @@ panel_scale(struct eagl *e, struct image *image)
 	if (panel_state < 0 || image->width != 1125 || image->height != 2436) {
 		return;
 	}
+	/*
+	 * 0432: only a surface the display has shown whole frames from (kern.sweetfb_swapids, the last four): 0430
+	 * scaled every screen-sized picture, PosterBoard's off-screen wallpaper snapshots too, onto the screen.
+	 */
+	{
+		static int mib[4];
+		static size_t mib_len;
+		uint32_t ids[4] = { 0, 0, 0, 0 };
+		size_t len = sizeof(ids);
+		uint32_t mine = IOSurfaceGetID(image->surface);
+		bool shown = false;
+
+		if (mib_len == 0) {
+			mib_len = 4;
+			if (sysctlnametomib("kern.sweetfb_swapids", mib, &mib_len) != 0) {
+				mib_len = 0;
+				panel_state = -1;
+				say("hakios-gl: no kern.sweetfb_swapids (kernel before 0432): frames stay stretched by the kernel\n");
+				return;
+			}
+		}
+		if (sysctl(mib, (u_int)mib_len, ids, &len, NULL, 0) != 0) {
+			return;
+		}
+		for (unsigned k = 0; k < 4; k++) {
+			shown = shown || (ids[k] != 0 && ids[k] == mine);
+		}
+		if (!shown) {
+			return;
+		}
+	}
 	if (panel_state == 0) {
 		uint32_t id = 0;
 		size_t len = sizeof(id);
