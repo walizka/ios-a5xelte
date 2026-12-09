@@ -1,0 +1,15 @@
+BEYOND1LTE: build fix for 0410 (declare kvtophys, the pmap header is not visible from bsd/).
+
+diff --git a/bsd/dev/beyond1lte_gpu.c b/bsd/dev/beyond1lte_gpu.c
+index 157d904..fd30010 100644
+--- a/bsd/dev/beyond1lte_gpu.c
++++ b/bsd/dev/beyond1lte_gpu.c
+@@ -26,7 +26,7 @@
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
+ #include <vm/vm_kern.h>
+-#include <arm/pmap/pmap.h>
++extern uint64_t kvtophys(vm_offset_t va);   /* osfmk/arm/pmap/pmap.h, not exported to bsd/ */
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
