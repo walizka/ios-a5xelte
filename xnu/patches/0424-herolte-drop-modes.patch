@@ -1,0 +1,64 @@
+herolte_drop: drop directories and libraries 0755 every boot; B1 MMAP line
+when mmap is refused for protection (the other way dyld gets errno 13).
+
+0423 made the shim failure fatal: dyld said "tried: .../libheroeagl.dylib
+(errno=13)" for backboardd, twice. Root-run tests open the same file.
+
+diff --git a/bsd/dev/herolte_drop.c b/bsd/dev/herolte_drop.c
+index d7f867a..de59d2c 100644
+--- a/bsd/dev/herolte_drop.c
++++ b/bsd/dev/herolte_drop.c
+@@ -259,6 +259,37 @@ hdrop_install(void)
+ 	unsigned files = 0, failed = 0;
+ 	char path[HDROP_MAX_PATH + 1];
+ 	(void)hdrop_mkdir("/private/var/herolte", 0755, ctx);
++	/*
++	 * backboardd (uid mobile) got EACCES on /private/var/herolte/lib/... and
++	 * dyld dropped the EAGL shim (S10 0423). Root's test programs never
++	 * noticed. Every boot: the drop directories 0755 root:wheel, the
++	 * libraries 0755, whatever an older package or iOS left there.
++	 */
++	{
++		static const char *const open_paths[] = {
++			"/private/var/herolte", "/private/var/herolte/lib",
++			"/private/var/herolte/lib/libheroeagl.dylib", "/private/var/herolte/lib/libOSMesa.8.dylib",
++			"/private/var/herolte/lib/libdrm.2.dylib", "/private/var/herolte/lib/libherosb.dylib",
++			"/private/var/herolte/lib/libheroapp.dylib",
++		};
++		for (unsigned i = 0; i < sizeof(open_paths) / sizeof(open_paths[0]); i++) {
++			vnode_t ovp = NULLVP;
++			if (vnode_lookup(open_paths[i], 0, &ovp, ctx) == 0) {
++				struct vnode_attr va;
++				VATTR_INIT(&va);
++				VATTR_WANTED(&va, va_mode);
++				VATTR_WANTED(&va, va_uid);
++				int before = vnode_getattr(ovp, &va, ctx) == 0 ? (int)(va.va_mode & ALLPERMS) : -1;
++				VATTR_INIT(&va);
++				VATTR_SET(&va, va_mode, 0755);
++				int e = vnode_setattr(ovp, &va, ctx);
++				vnode_put(ovp);
++				if (before != 0755) {
++					printf("HEROLTE DROP: %s mode %o -> 0755: %d\n", open_paths[i], before, e);
++				}
++			}
++		}
++	}
+ 	if (hdrop_installed_id(ctx) == h.id) {
+ 		printf("HEROLTE DROP: package %llu already installed\n", h.id);
+ 		goto out;
+diff --git a/bsd/kern/kern_mman.c b/bsd/kern/kern_mman.c
+index a583ee4..c95e3d1 100644
+--- a/bsd/kern/kern_mman.c
++++ b/bsd/kern/kern_mman.c
+@@ -934,6 +934,11 @@ map_file_retry:
+ 		break;
+ 	case KERN_PROTECTION_FAILURE:
+ 		error =  EACCES;
++#if defined(ARM64_BOARD_CONFIG_BEYOND1LTE)
++		/* S10: dyld reported errno 13 for the EAGL shim in backboardd. */
++		printf("B1 MMAP: %s[%d] prot 0x%x maxprot 0x%x flags 0x%x refused (protection)\n",
++		    proc_best_name(p), proc_getpid(p), prot, maxprot, flags);
++#endif
+ 		break;
+ 	default:
+ 		error =  EINVAL;
