@@ -1,0 +1,28 @@
+HeroGPU: IOAcceleratorES names the HeroMetal plug-in (herometal=0: off).
+
+As on the S7 (xnu 9198): Metal.framework then loads HeroMetal.bundle, which
+hands a Panfrost Metal device to the processes in metal.allow (wallpapers).
+
+diff --git a/iokit/Kernel/arm/HeroGPU.cpp b/iokit/Kernel/arm/HeroGPU.cpp
+index 13b0909..68eba05 100644
+--- a/iokit/Kernel/arm/HeroGPU.cpp
++++ b/iokit/Kernel/arm/HeroGPU.cpp
+@@ -326,7 +326,17 @@ HeroGPU::start(IOService *provider)
+ 	PE_parse_boot_argn("heroaccel", &accel, sizeof(accel));
+ 	if (accel) {
+ 		IOAcceleratorES *es = OSTypeAlloc(IOAcceleratorES);
+-		if (es != NULL && es->init() && es->attach(this)) {
++		int metal = 1;
++		PE_parse_boot_argn("herometal", &metal, sizeof(metal));
++		bool es_ok = es != NULL && es->init();
++		if (es_ok && metal) {
++			/* Metal.framework loads /System/Library/Extensions/HeroMetal.bundle for this
++			 * accelerator (hero-run installs it from the drop zone); the plug-in hands a
++			 * device only to the processes in /private/var/herolte/metal.allow. */
++			es->setProperty("MetalPluginName", "HeroMetal");
++			es->setProperty("MetalPluginClassName", "HeroMetalDevice");
++		}
++		if (es_ok && es->attach(this)) {
+ 			es->registerService();
+ 			IOLog("HEROGPU: IOAcceleratorES registered\n");
+ 		}
