@@ -1281,7 +1281,7 @@ panel_scale(struct eagl *e, struct image *image)
 	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, panel_framebuffer);
 	glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, panel_texture, 0);
 	glBlitFramebuffer(0, 0, image->width, image->height, 0, image->invert ? panel_h : 0, panel_w,
-	    image->invert ? 0 : panel_h, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+	    image->invert ? 0 : panel_h, GL_COLOR_BUFFER_BIT, 0x2601 /* GL_LINEAR */);
 	glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)read);
 	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)draw);
 	if (panel_state == 1) {
