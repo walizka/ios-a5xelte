@@ -1,0 +1,70 @@
+BEYOND1LTE: let the GPU scale frames onto the panel (kern.sweetfb_panel).
+
+The kernel stretched every 1125x2436 frame onto the 1440x3040 panel with the
+CPU (17 MB a frame, kernel_task 150-270%). The panel surface id is now in
+kern.sweetfb_panel; backboardd's GL bridge blits each frame onto it with the
+Mali and sets kern.sweetfb_gpuscaled, after which whole frames are not
+copied by the kernel. sweetfb_gpuscale=0 keeps the old path.
+
+diff --git a/bsd/dev/herolte_drop.c b/bsd/dev/herolte_drop.c
+index bfa5c02..7a617bf 100644
+--- a/bsd/dev/herolte_drop.c
++++ b/bsd/dev/herolte_drop.c
+@@ -31,6 +31,18 @@
+ #include <pexpert/pexpert.h>
+ #include <sys/vnode_if.h>
+ #include <sys/ioccom.h>
++#include <sys/sysctl.h>
++
++/*
++ * 0430 (SweetFramebuffer.cpp): the panel's surface, for backboardd's GL bridge to scale each frame onto
++ * with the GPU; once it does, it sets kern.sweetfb_gpuscaled and the kernel copies no whole frame.
++ */
++extern uint32_t sweetfb_panel_id, sweetfb_gpu_scaled;
++uint32_t sweetfb_panel_id, sweetfb_gpu_scaled;
++SYSCTL_UINT(_kern, OID_AUTO, sweetfb_panel, CTLFLAG_RD | CTLFLAG_LOCKED, &sweetfb_panel_id, 0,
++    "panel surface for GPU scaling (0: none)");
++SYSCTL_UINT(_kern, OID_AUTO, sweetfb_gpuscaled, CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, &sweetfb_gpu_scaled, 0,
++    "whole frames are scaled onto the panel by the GPU");
+ 
+ uint64_t herolte_ufs_root_room(void);   /* herolte_ufs.c */
+ #define HDROP_HFS_RESIZE _IOW('h', 2, u_int64_t)        /* HFSIOC_RESIZE_VOLUME */
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index e758347..4914b08 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -62,6 +62,7 @@ static void sweet_fb_copy_init(void);
+ /* No CPU copies to the panel before this mach time (herolte_gpu.c). */
+ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern "C" void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
++extern "C" uint32_t sweetfb_panel_id, sweetfb_gpu_scaled;      /* herolte_drop.c: kern.sweetfb_panel, kern.sweetfb_gpuscaled */
+ extern "C" uint64_t sweet_fb_hold_until;
+ uint64_t sweet_fb_hold_until;
+ /* Last surface copied full-screen to the panel (GPU copy test). */
+@@ -503,6 +504,13 @@ AppleCLCD::start(IOService *provider)
+ 		 * 2436 once backboardd presented through the GPU). */
+ 		SweetSurface *panel = sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, SWEET_FB_FORMAT_BGRA);
+ 		fPixels = panel != NULL ? panel->kernelAddress() : 0;
++		/* 0430: backboardd's GL bridge scales its frames onto the panel with the Mali
++		 * (kern.sweetfb_panel names this surface); sweetfb_gpuscale=0 keeps it hidden. */
++		int gpuscale = 1;
++		PE_parse_boot_argn("sweetfb_gpuscale", &gpuscale, sizeof(gpuscale));
++		if (panel != NULL && gpuscale) {
++			sweetfb_panel_id = panel->id;
++		}
+ 	} else
+ #endif
+ 	if (fScaled) {
+@@ -1231,6 +1239,12 @@ AppleCLCD::present(const uint8_t *rec)
+ 		}
+ #endif
+ #if defined(ARM64_BOARD_CONFIG_BEYOND1LTE)
++		/* 0430: a whole frame the GPU has already scaled onto the panel: nothing to copy */
++		if (src != 0 && fScaled && sweetfb_gpu_scaled != 0 && sweetfb_panel_id != 0 && dx == 0 && dy == 0 &&
++		    sx == 0 && sy == 0 && w == (int32_t)fLogicalW && h == (int32_t)fLogicalH) {
++			s->release();
++			continue;
++		}
+ 		if (src != 0 && s == fSurface && h > 0 && sy >= 0 && (uint32_t)(sy + h) <= s->height) {
+ 			/* only the rows this swap reads */
+ 			FlushPoC_DcacheRegion((vm_offset_t)(src + s->offset + (uint64_t)sy * s->bytesPerRow),

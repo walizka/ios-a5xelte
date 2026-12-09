@@ -178,9 +178,21 @@ preview_for_view(id self, SEL command, id view)
    __attribute__((used)) static const struct { const void *with; const void *what; } hero_interpose_##original \
    __attribute__((section("__DATA,__interpose"))) = { (const void *)&replacement, (const void *)&original }
 
+static unsigned hero_said;      /* one line for each hook, the first time */
+
+static void
+hero_said_once(unsigned bit, const char *what)
+{
+   if (!(hero_said & bit)) {
+      hero_said |= bit;
+      herodrm_log("%s: no hardware decoder: %s", getprogname(), what);
+   }
+}
+
 static Boolean
 hero_vt_hw_supported(CMVideoCodecType codec)
 {
+   hero_said_once(1, "VTIsHardwareDecodeSupported asked");
    (void)codec;
    return false;
 }
@@ -191,6 +203,7 @@ hero_vt_session_create(CFAllocatorRef allocator, CMVideoFormatDescriptionRef for
                        CFDictionaryRef attributes, const VTDecompressionOutputCallbackRecord *callback,
                        VTDecompressionSessionRef *session)
 {
+   hero_said_once(2, "a VideoToolbox decoder session made in software");
    CFMutableDictionaryRef soft = specification ? CFDictionaryCreateMutableCopy(NULL, 0, specification)
       : CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
    if (soft != NULL) {
@@ -217,6 +230,7 @@ hero_no_hw_options(CFDictionaryRef options)
 static CGImageRef
 hero_image_at_index(CGImageSourceRef source, size_t index, CFDictionaryRef options)
 {
+   hero_said_once(4, "an ImageIO image decoded");
    CFDictionaryRef soft = hero_no_hw_options(options);
    CGImageRef image = CGImageSourceCreateImageAtIndex(source, index, soft ? soft : options);
    if (soft != NULL)
@@ -228,6 +242,7 @@ HERO_INTERPOSE(hero_image_at_index, CGImageSourceCreateImageAtIndex);
 static CGImageRef
 hero_thumbnail_at_index(CGImageSourceRef source, size_t index, CFDictionaryRef options)
 {
+   hero_said_once(8, "an ImageIO thumbnail decoded");
    CFDictionaryRef soft = hero_no_hw_options(options);
    CGImageRef image = CGImageSourceCreateThumbnailAtIndex(source, index, soft ? soft : options);
    if (soft != NULL)

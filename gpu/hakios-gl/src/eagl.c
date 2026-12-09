@@ -1221,6 +1221,79 @@ frame_begin(struct eagl *e)
  * glFlush, glFinish: what was drawn must be where the display takes it from. `finished`: the
  * library has been waited for already.
  */
+/*
+ * Galaxy S10 port (xnu 0430): the panel (1440 x 3040) is bigger than the iPhone X canvas CoreAnimation draws
+ * (1125 x 2436), and the kernel stretched every frame onto it with the CPU -- 17 MB a frame, two cores. When the
+ * kernel names the panel's surface (kern.sweetfb_panel), a whole canvas frame goes onto it here instead, scaled by
+ * the GPU, and kern.sweetfb_gpuscaled tells the kernel to copy no whole frame itself. HERO_GPUSCALE=0: not done.
+ */
+static int panel_state;                 /* 0: not looked for yet, 1: ready, -1: none */
+static GLuint panel_texture, panel_framebuffer;
+static GLint panel_w, panel_h;
+
+static void
+panel_scale(struct eagl *e, struct image *image)
+{
+	if (panel_state < 0 || image->width != 1125 || image->height != 2436) {
+		return;
+	}
+	if (panel_state == 0) {
+		uint32_t id = 0;
+		size_t len = sizeof(id);
+		const char *env = getenv("HERO_GPUSCALE");
+		GLint bound = 0;
+
+		panel_state = -1;
+		if ((env != NULL && env[0] == '0') || sysctlbyname("kern.sweetfb_panel", &id, &len, NULL, 0) != 0 || id == 0) {
+			return;
+		}
+		panel_w = 1440;
+		panel_h = 3040;
+		IOSurfaceRef panel = IOSurfaceLookup(id);
+		if (panel != NULL) {
+			panel_w = (GLint)IOSurfaceGetWidth(panel);
+			panel_h = (GLint)IOSurfaceGetHeight(panel);
+			CFRelease(panel);
+		}
+		glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+		glGenTextures(1, &panel_texture);
+		glBindTexture(GL_TEXTURE_2D, panel_texture);
+		int ok = hakios_gl_surface_texture(e->gl, id);
+		glBindTexture(GL_TEXTURE_2D, (GLuint)bound);
+		if (!ok) {
+			glDeleteTextures(1, &panel_texture);
+			say("hakios-gl: the panel's surface %u is no texture: frames stay stretched by the kernel\n", id);
+			return;
+		}
+		glGenFramebuffers(1, &panel_framebuffer);
+		panel_state = 1;
+		say("hakios-gl: frames go onto the panel (surface %u, %d x %d) scaled by the GPU\n", id, panel_w, panel_h);
+	}
+	GLint read = 0, draw = 0;
+
+	glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
+	if (e->reader == 0) {
+		glGenFramebuffers(1, &e->reader);
+	}
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, e->reader);
+	glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, image->texture, 0);
+	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, panel_framebuffer);
+	glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, panel_texture, 0);
+	glBlitFramebuffer(0, 0, image->width, image->height, 0, image->invert ? panel_h : 0, panel_w,
+	    image->invert ? 0 : panel_h, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)read);
+	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)draw);
+	if (panel_state == 1) {
+		uint32_t one = 1;
+
+		panel_state = 2;
+		if (sysctlbyname("kern.sweetfb_gpuscaled", NULL, NULL, &one, sizeof(one)) != 0) {
+			say("hakios-gl: kern.sweetfb_gpuscaled could not be set: the kernel goes on copying too\n");
+		}
+	}
+}
+
 static void frame_functions(struct eagl *e);
 static void
 frame_end(struct eagl *e, bool finished)
@@ -1234,11 +1307,13 @@ frame_end(struct eagl *e, bool finished)
 	for (unsigned i = 0; i < e->image_count; i++) {
 		if (e->images[i].target && e->images[i].drawn && e->images[i].mirror != 0) {
 			target_to_surface(e, &e->images[i]);    /* (the GPU's copy: before what follows sends it out) */
+			panel_scale(e, &e->images[i]);
 			e->images[i].synced_pending = true;
 			in_place++;
 			glFlush();                              /* (also after a glFinish: the copy is new since) */
 		}
 		if (e->images[i].target && e->images[i].drawn && e->images[i].shared) {
+			panel_scale(e, &e->images[i]);
 			in_place++;
 		}
 	}
