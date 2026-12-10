@@ -1,0 +1,65 @@
+beyond1lte 0435: GPU PLL relock keeps S-Boot P/S and bit 4, fixed wait (no STABLE bit), muxes always back on the PLL
+
+diff --git a/bsd/dev/beyond1lte_gpu.c b/bsd/dev/beyond1lte_gpu.c
+index 3df4e92..ce3343e 100644
+--- a/bsd/dev/beyond1lte_gpu.c
++++ b/bsd/dev/beyond1lte_gpu.c
+@@ -261,20 +261,22 @@ bg_pll_set(uint32_t con_value)
+ 	*con = *con & ~(1u << 31);                      /* PLL off */
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+ 	delay(2);
+-	*con = (con_value & 0x03ff3f07u) | (1u << 31);  /* P, M, S; on */
++	/*
++	 * 0435: the whole value as given (S-Boot's has bit 4 set, which 0434 dropped), then a fixed wait: bit 29
++	 * (STABLE in cmucal-sfr) reads 0 on this PLL even running (0x80600412), so 0434 took every relock for a
++	 * failure and left the GPU on the 26 MHz oscillator. The muxes always go back to the PLL.
++	 */
++	*con = con_value | (1u << 31);
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+ 	bool stable = false;
+-	for (int i = 0; i < 2000 && !stable; i++) {
++	for (int i = 0; i < 300 && !stable; i++) {
+ 		stable = (*con & (1u << 29)) != 0;
+-		if (!stable) {
+-			delay(1);
+-		}
+-	}
+-	if (stable) {
+-		bg_mux(bus_user, 1u << 4, 1, 1u << 7);  /* BUS_USER on PLL_G3D */
+-		bg_mux(busd, 1u, 0, 1u << 16);          /* the GPU on BUS_USER */
++		delay(1);
+ 	}
+-	return stable;
++	delay(200);
++	bg_mux(bus_user, 1u << 4, 1, 1u << 7);          /* BUS_USER on PLL_G3D */
++	bg_mux(busd, 1u, 0, 1u << 16);                  /* the GPU on BUS_USER */
++	return true;
+ }
+ 
+ static void
+@@ -308,8 +310,14 @@ bg_clock_setup(void)
+ 	if (mhz > 702) {
+ 		mhz = 702;
+ 	}
+-	uint32_t m = (uint32_t)mhz * 4u / 26u;          /* P 1, S 2: 6.5 MHz steps */
+-	uint32_t want = (m << 16) | (1u << 8) | 2u;
++	/* S-Boot's P and S kept (0x80600412: M 96, P 4, S 2 = 156 MHz): only M, in 1.625 MHz steps */
++	uint32_t p = (bg_pll_old >> 8) & 0x3f, sdiv = bg_pll_old & 7;
++	uint32_t m = (uint32_t)(((uint64_t)mhz * p << sdiv) / 26u);
++	if (m == 0 || m > 0x3ff) {
++		printf("B1 CLK: M %u out of range: left alone\n", m);
++		return;
++	}
++	uint32_t want = (bg_pll_old & ~(0x3ffu << 16)) | (m << 16);
+ 	if ((bg_pll_old & (1u << 31)) == 0 || bg_pll_mhz(bg_pll_old) == 0 || bg_pll_mhz(bg_pll_old) > 1000) {
+ 		printf("B1 CLK: PLL_G3D does not look like a running 0818X PLL: left alone\n");
+ 		return;
+@@ -319,7 +327,7 @@ bg_clock_setup(void)
+ 		(void)bg_pll_set(bg_pll_old);
+ 	}
+ 	bg_pll_raised = ok;
+-	printf("B1 CLK: GPU clock %s: PLL_G3D %#x (~%u MHz), BUS_USER %#x, BUSD %#x\n", ok ? "raised" : "NOT locked, put back",
++	printf("B1 CLK: GPU clock %s: PLL_G3D %#x (~%u MHz), BUS_USER %#x, BUSD %#x\n", ok ? "raised" : "put back",
+ 	    *(volatile uint32_t *)(bg_cmu + 0x140), bg_pll_mhz(*(volatile uint32_t *)(bg_cmu + 0x140)),
+ 	    *(volatile uint32_t *)(bg_cmu_g3d + 0x120), *(volatile uint32_t *)(bg_cmu_g3d + 0x1000));
+ }
