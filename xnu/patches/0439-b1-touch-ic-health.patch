@@ -1,0 +1,78 @@
+beyond1lte 0439: touch IC health like sec_ts: re-init on its boot-complete status, clear a stuck event stack, boot status check when quiet
+
+diff --git a/bsd/dev/beyond1lte_touch.c b/bsd/dev/beyond1lte_touch.c
+index a75e3dd..eb895d0 100644
+--- a/bsd/dev/beyond1lte_touch.c
++++ b/bsd/dev/beyond1lte_touch.c
+@@ -35,7 +35,9 @@ void beyond1lte_touch_probe(void);
+ static vm_offset_t bt_i2c, bt_usi, bt_gpp;
+ static vm_offset_t bt_alive;               /* 0433: ALIVE pins, the IC interrupt line GPA1-0 */
+ static unsigned bt_irq_seen, bt_idle_polls, bt_irq_told;
+-static int bt_long_reads;                  /* boot-arg b1touch_long=1: the 0x61 read of the other events */
++static int bt_long_reads;
++static bool bt_ic_reset;                   /* 0439: a status event said the IC restarted */
++static unsigned bt_status_logs, bt_empty_low, bt_quiet_polls;                  /* boot-arg b1touch_long=1: the 0x61 read of the other events */
+ static int bt_sleep;
+ static unsigned bt_timeout_us = 100000, bt_fail_logs;
+ static uint8_t bt_last_cmd;
+@@ -359,6 +361,22 @@ bt_release_all(void)
+ static void
+ bt_event(const uint8_t e[BT_EVENT], unsigned *lines)
+ {
++	if ((e[0] & 3) == 1) {
++		/*
++		 * 0439: status events, ignored before. sec_ts re-initialises the IC on "boot complete" (status id 0,
++		 * data 0x20: the IC reset itself, e.g. its watchdog or ESD) -- sense is off after that and no touch
++		 * comes again: what touch dying with no bus error at all looked like (boot ios29).
++		 */
++		if (bt_status_logs < 24) {
++			bt_status_logs++;
++			printf("B1 TOUCH: status event %02x %02x %02x %02x %02x %02x %02x %02x\n", e[0], e[1], e[2], e[3], e[4],
++			    e[5], e[6], e[7]);
++		}
++		if (e[1] == 0x00 && e[2] == 0x20) {
++			bt_ic_reset = true;
++		}
++		return;
++	}
+ 	if ((e[0] & 3) != 0) {
+ 		return;
+ 	}
+@@ -452,6 +470,37 @@ bt_thread(__unused void *arg, __unused wait_result_t wr)
+ 		uint8_t ev[32][BT_EVENT];
+ 		bzero(ev, sizeof(ev));
+ 		bool ok = bt_command(0x60, ev[0], BT_EVENT);
++		/*
++		 * 0439: the IC's health, as sec_ts keeps it: a restart it reported -> init again; the line held low
++		 * with nothing to read 50 times -> clear its event stack (0x62); no event for ~3 s (ten idle reads)
++		 * -> ask its boot status (0x55), and if it is not 0x20 (application running), init again.
++		 */
++		if (ok && ev[0][0] == 0 && bt_alive != 0 && (*(volatile uint32_t *)(bt_alive + 0x24) & 1u) == 0 &&
++		    ++bt_empty_low >= 50) {
++			uint8_t clear = 0x62;
++			bt_empty_low = 0;
++			printf("B1 TOUCH: line low with no event: clearing the event stack\n");
++			(void)bt_write(&clear, 1);
++		}
++		if (ok && ev[0][0] != 0) {
++			bt_empty_low = 0;
++			bt_quiet_polls = 0;
++		} else if (ok && ++bt_quiet_polls >= 10) {
++			uint8_t boot = 0;
++			bt_quiet_polls = 0;
++			if (bt_command(0x55, &boot, 1) && boot != 0x20) {
++				printf("B1 TOUCH: boot status 0x%x while quiet: init again\n", boot);
++				bt_ic_reset = true;
++			}
++		}
++		if (bt_ic_reset) {
++			bt_ic_reset = false;
++			bt_release_all();
++			ready = false;
++			attempt = 0;
++			printf("B1 TOUCH: the IC restarted: init again\n");
++			continue;
++		}
+ 		if (ok && ev[0][0]) {
+ 			bt_event(ev[0], &lines);
+ 			/* Left-event count only in a coordinate event; at most 7 more
