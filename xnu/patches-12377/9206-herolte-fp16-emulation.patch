@@ -1,0 +1,866 @@
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 4f8b291..8aca5fc 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -39,6 +39,9 @@
+ #include <kern/cpc.h>
+ #include <arm64/instructions.h>
+ #include <arm64/herolte_v80emu.h>
++#if HEROLTE_V80EMU
++extern bool herolte_fp16emu_handle(arm_saved_state_t *state, uint32_t instr);
++#endif
+ #include <arm64/sweet_fjcvtzs.h>
+ #include <arm64/sweet_pacemu.h>
+ 
+@@ -1345,6 +1348,10 @@ handle_uncategorized(arm_saved_state_t *state)
+ 	if (herolte_v80emu_handle(state, instr)) {
+ 		return;
+ 	}
++	/* FEAT_FP16 (iOS 26 is built for A13: QuartzCore, CoreGraphics...) */
++	if (herolte_fp16emu_handle(state, instr)) {
++		return;
++	}
+ #endif /* HEROLTE_V80EMU */
+ 
+ #if CONFIG_DTRACE
+diff --git a/osfmk/conf/files.arm64 b/osfmk/conf/files.arm64
+index a24c493..f01f6c8 100644
+--- a/osfmk/conf/files.arm64
++++ b/osfmk/conf/files.arm64
+@@ -66,6 +66,7 @@ osfmk/arm64/gxf_exceptions.s	optional nos_arm_asm
+ osfmk/arm64/lowmem_vectors.c	standard
+ osfmk/arm64/sleh.c			standard
+ osfmk/arm64/herolte_v80emu.c		standard
++osfmk/arm64/herolte_fp16emu.c		standard
+ osfmk/arm64/start.s	optional nos_arm_asm config_pmap_ppl
+ osfmk/arm64/pinst.s	optional nos_arm_asm
+ osfmk/arm64/cswitch.s	optional nos_arm_asm
+diff --git a/osfmk/arm64/herolte_fp16emu.c b/osfmk/arm64/herolte_fp16emu.c
+new file mode 100644
+index 0000000..6291f67
+--- /dev/null
++++ b/osfmk/arm64/herolte_fp16emu.c
+@@ -0,0 +1,64 @@
++/*
++ * HEROLTE: FEAT_FP16 emulation for 64-bit EL0 threads (see
++ * herolte_fp16emu_core.h). Called from handle_uncategorized() after v80emu.
++ */
++#include <arm64/herolte_v80emu.h>
++#if HEROLTE_V80EMU
++#include <arm64/herolte_fp16emu_core.h>
++#include <arm64/proc_reg.h>
++#include <arm/thread.h>
++#include <kern/misc_protos.h>
++#include <kern/task.h>
++#include <kern/thread.h>
++#include <mach/arm/thread_status.h>
++#include <os/atomic_private.h>
++
++bool herolte_fp16emu_handle(arm_saved_state_t *state, uint32_t instr);
++
++static uint64_t herolte_fp16emu_count;
++
++bool
++herolte_fp16emu_handle(arm_saved_state_t *state, uint32_t instr)
++{
++	thread_t thread = current_thread();
++	arm_neon_saved_state_t *ns = thread->machine.uNeon;
++	struct f16emu_cpu cpu;
++
++	if (!PSR64_IS_USER64(get_saved_state_cpsr(state)) || ns == NULL || !is_neon_saved_state64(ns)) {
++		return false;
++	}
++	arm_neon_saved_state64_t *ns64 = neon_state64(ns);
++
++	for (unsigned n = 0; n < 31; n++) {
++		cpu.x[n] = get_saved_state_reg(state, n);
++	}
++	for (unsigned n = 0; n < 32; n++) {
++		cpu.v[n][0] = (uint64_t)ns64->v.q[n];
++		cpu.v[n][1] = (uint64_t)(ns64->v.q[n] >> 64);
++	}
++	cpu.fpcr = ns64->fpcr;
++	cpu.fpsr = ns64->fpsr;
++	cpu.nzcv = (uint32_t)get_saved_state_cpsr(state) & 0xf0000000u;
++
++	if (!f16emu_step(&cpu, instr)) {
++		return false;
++	}
++
++	for (unsigned n = 0; n < 31; n++) {
++		set_saved_state_reg(state, n, (register_t)cpu.x[n]);
++	}
++	for (unsigned n = 0; n < 32; n++) {
++		ns64->v.q[n] = ((uint128_t)cpu.v[n][1] << 64) | cpu.v[n][0];
++	}
++	ns64->fpsr = cpu.fpsr;
++	set_saved_state_cpsr(state, (get_saved_state_cpsr(state) & ~0xf0000000u) | cpu.nzcv);
++	set_saved_state_pc(state, get_saved_state_pc(state) + 4);
++
++	uint64_t c = os_atomic_inc_orig(&herolte_fp16emu_count, relaxed);
++	if (c < 8 || (c & (c - 1)) == 0) {
++		printf("HEROLTE fp16emu: #%llu pid=%d pc=0x%llx insn=0x%08x\n", c + 1,
++		    task_pid(current_task()), get_saved_state_pc(state) - 4, instr);
++	}
++	return true;
++}
++#endif /* HEROLTE_V80EMU */
+diff --git a/osfmk/arm64/herolte_fp16emu_core.h b/osfmk/arm64/herolte_fp16emu_core.h
+new file mode 100644
+index 0000000..00c6496
+--- /dev/null
++++ b/osfmk/arm64/herolte_fp16emu_core.h
+@@ -0,0 +1,753 @@
++/*
++ * HEROLTE (Galaxy S7, Exynos 8890, ARMv8.0): emulation of the FEAT_FP16
++ * half-precision data-processing instructions that the iOS 26 arm64e userland
++ * (built for A13 and later) executes, e.g. QuartzCore's
++ * "ldr h0, [x21, #0x26]; fmov h1, #1.0; fcmp h0, h1" that killed backboardd
++ * with SIGILL (boot 26k9).
++ *
++ * Every operation is carried out by the FPU in single precision on the
++ * exactly converted inputs, then rounded once to half precision with the
++ * thread's rounding mode (FPCR.RMode/FZ/DN). For +, -, *, / and sqrt this
++ * gives the correctly rounded half result (24 >= 2 * 11 + 2); fused
++ * multiply-add rounds twice, which differs only in rare last-bit cases.
++ * FPSR cumulative flags are accumulated into the thread's FPSR.
++ *
++ * Covered: scalar FP data-processing with ftype = half (1-source, 2-source,
++ * 3-source, compare, conditional compare/select, immediate, conversions to
++ * and from general registers), Advanced SIMD three-same / two-register-misc /
++ * by-element FP16 (vector and scalar), FP16 pairwise and across-lanes
++ * reductions, and the half-precision vector FMOV immediate.
++ * Not covered (left to SIGILL): fixed-point conversions, FCMLA/FCADD, FMLAL.
++ *
++ * Plain C plus base-ARMv8.0 FP instructions in inline assembly, so the same
++ * file is tested on the host under qemu-aarch64 against a CPU that has FP16
++ * (f16test.c: 136 instruction forms, 544000 random cases, all equal but 9
++ * last-bit FMLA/FMLS double-rounding cases).
++ */
++#ifndef _ARM64_HEROLTE_FP16EMU_CORE_H_
++#define _ARM64_HEROLTE_FP16EMU_CORE_H_
++
++#include <stdint.h>
++#include <stdbool.h>
++
++struct f16emu_cpu {
++	uint64_t x[31];
++	uint64_t v[32][2];      /* [0] = bits 63:0, [1] = bits 127:64 */
++	uint32_t fpcr;
++	uint32_t fpsr;
++	uint32_t nzcv;          /* in CPSR positions (bits 31:28) */
++};
++
++/* ---------------------------------------------------------------- FPU glue */
++
++#define F16_FPCR_KEEP   0x03c00000u     /* RMode, FZ, DN */
++#define F16_FPSR_FLAGS  0x0000009fu     /* IOC DZC OFC UFC IXC IDC */
++
++struct f16emu_fpu {
++	uint64_t saved_fpcr, saved_fpsr;
++};
++
++static inline void
++f16_fpu_enter(struct f16emu_fpu *f, uint32_t fpcr)
++{
++	uint64_t nc = fpcr & F16_FPCR_KEEP;
++	__asm__ volatile ("mrs %0, fpcr\n\tmrs %1, fpsr\n\tmsr fpcr, %2\n\tmsr fpsr, xzr"
++	    : "=&r"(f->saved_fpcr), "=&r"(f->saved_fpsr) : "r"(nc) : "memory");
++}
++
++static inline uint32_t
++f16_fpu_leave(struct f16emu_fpu *f)
++{
++	uint64_t flags;
++	__asm__ volatile ("mrs %0, fpsr\n\tmsr fpcr, %1\n\tmsr fpsr, %2"
++	    : "=&r"(flags) : "r"(f->saved_fpcr), "r"(f->saved_fpsr) : "memory");
++	return (uint32_t)flags & F16_FPSR_FLAGS;
++}
++
++/* half <-> single, exact one way, rounded (FPCR) the other */
++static inline uint32_t
++f16_h2s(uint16_t h)
++{
++	uint32_t r, a = h;
++	__asm__ volatile ("fmov s0, %w1\n\tfcvt s0, h0\n\tfmov %w0, s0" : "=r"(r) : "r"(a) : "v0");
++	return r;
++}
++
++static inline uint16_t
++f16_s2h(uint32_t s)
++{
++	uint32_t r;
++	__asm__ volatile ("fmov s0, %w1\n\tfcvt h0, s0\n\tfmov %w0, s0" : "=r"(r) : "r"(s) : "v0");
++	return (uint16_t)r;
++}
++
++#define F16_S2(insn, a, b) ({ uint32_t _r; \
++	__asm__ volatile ("fmov s0, %w1\n\tfmov s1, %w2\n\t" insn " s0, s0, s1\n\tfmov %w0, s0" \
++	    : "=r"(_r) : "r"(a), "r"(b) : "v0", "v1"); _r; })
++#define F16_S1(insn, a) ({ uint32_t _r; \
++	__asm__ volatile ("fmov s0, %w1\n\t" insn " s0, s0\n\tfmov %w0, s0" \
++	    : "=r"(_r) : "r"(a) : "v0"); _r; })
++
++enum f16_op {
++	F16_ADD, F16_SUB, F16_MUL, F16_DIV, F16_MAX, F16_MIN, F16_MAXNM, F16_MINNM,
++	F16_MULX, F16_ABD, F16_RECPS, F16_RSQRTS, F16_NMUL,
++	F16_SQRT, F16_RECPE, F16_RSQRTE, F16_RINTN, F16_RINTP, F16_RINTM, F16_RINTZ,
++	F16_RINTA, F16_RINTX, F16_RINTI,
++};
++
++/* op on single-precision bit patterns */
++static inline uint32_t
++f16_sop(enum f16_op op, uint32_t a, uint32_t b)
++{
++	switch (op) {
++	case F16_ADD:    return F16_S2("fadd", a, b);
++	case F16_SUB:    return F16_S2("fsub", a, b);
++	case F16_MUL:    return F16_S2("fmul", a, b);
++	case F16_DIV:    return F16_S2("fdiv", a, b);
++	case F16_MAX:    return F16_S2("fmax", a, b);
++	case F16_MIN:    return F16_S2("fmin", a, b);
++	case F16_MAXNM:  return F16_S2("fmaxnm", a, b);
++	case F16_MINNM:  return F16_S2("fminnm", a, b);
++	case F16_MULX:   return F16_S2("fmulx", a, b);
++	case F16_ABD:    return F16_S2("fabd", a, b);
++	case F16_RECPS:  return F16_S2("frecps", a, b);
++	case F16_RSQRTS: return F16_S2("frsqrts", a, b);
++	case F16_NMUL:   return F16_S2("fnmul", a, b);
++	case F16_SQRT:   return F16_S1("fsqrt", a);
++	case F16_RECPE:  return F16_S1("frecpe", a);
++	case F16_RSQRTE: return F16_S1("frsqrte", a);
++	case F16_RINTN:  return F16_S1("frintn", a);
++	case F16_RINTP:  return F16_S1("frintp", a);
++	case F16_RINTM:  return F16_S1("frintm", a);
++	case F16_RINTZ:  return F16_S1("frintz", a);
++	case F16_RINTA:  return F16_S1("frinta", a);
++	case F16_RINTX:  return F16_S1("frintx", a);
++	case F16_RINTI:  return F16_S1("frinti", a);
++	}
++	return 0;
++}
++
++/* NaN handling on the half inputs (the single-precision path quiets sNaNs
++ * on conversion, which loses their priority and MAXNM's treatment) */
++static inline bool
++f16_isnan(uint16_t h)
++{
++	return (h & 0x7c00) == 0x7c00 && (h & 0x03ff) != 0;
++}
++
++static inline bool
++f16_issnan(uint16_t h)
++{
++	return f16_isnan(h) && !(h & 0x0200);
++}
++
++static inline uint16_t
++f16_nan_result(uint16_t h)
++{
++	uint64_t fpcr;
++	__asm__ volatile ("mrs %0, fpcr" : "=r"(fpcr));
++	return (fpcr & (1u << 25)) ? 0x7e00 : (uint16_t)(h | 0x0200);
++}
++
++/* FPProcessNaNs over up to three operands in order; true if one was a NaN */
++static inline bool
++f16_process_nans(const uint16_t *ops, unsigned n, uint16_t *r)
++{
++	for (unsigned k = 0; k < n; k++) {
++		if (f16_issnan(ops[k])) {
++			*r = f16_nan_result(ops[k]);
++			return true;
++		}
++	}
++	for (unsigned k = 0; k < n; k++) {
++		if (f16_isnan(ops[k])) {
++			*r = f16_nan_result(ops[k]);
++			return true;
++		}
++	}
++	return false;
++}
++
++static inline uint16_t
++f16_hop(enum f16_op op, uint16_t a, uint16_t b)
++{
++	uint16_t ops[2] = { a, b }, nr;
++	bool two = op <= F16_NMUL;
++	uint32_t r;
++
++	if (op == F16_ABD) {            /* FPAbs(FPSub()): round the signed difference */
++		return (uint16_t)(f16_hop(F16_SUB, a, b) & 0x7fff);
++	}
++	if (op == F16_NMUL) {           /* FPNeg(FPMul()) */
++		return (uint16_t)(f16_hop(F16_MUL, a, b) ^ 0x8000);
++	}
++	/* the FPU runs anyway: it raises the flags (IOC for an sNaN) */
++	r = f16_sop(op, f16_h2s(a), f16_h2s(b));
++	if (op == F16_RECPS || op == F16_RSQRTS) {
++		ops[0] ^= 0x8000;       /* FPRecipStepFused/FPRSqrtStepFused negate op1 first */
++	}
++	if (two && f16_process_nans(ops, 2, &nr)) {
++		bool nm = op == F16_MAXNM || op == F16_MINNM;
++		/* MAXNM/MINNM: a single quiet NaN loses against a number */
++		if (!nm || f16_issnan(a) || f16_issnan(b) || (f16_isnan(a) && f16_isnan(b))) {
++			return nr;
++		}
++	}
++	/*
++	 * The estimates are defined on the half format itself; a single-precision
++	 * estimate rounded to half is as good (FRECPE/FRSQRTE are 8-bit estimates).
++	 */
++	return f16_s2h(r);
++}
++
++/* fused a + n * m (FMLA, FMADD), on halves; n * m is exact in single */
++static inline uint16_t
++f16_fma(uint16_t a, uint16_t n, uint16_t m, bool negprod, bool nega)
++{
++	uint32_t sa, sn, sm, r;
++	uint16_t ops[3], nr;
++	if (negprod) {
++		n ^= 0x8000;
++	}
++	if (nega) {
++		a ^= 0x8000;
++	}
++	sa = f16_h2s(a);
++	sn = f16_h2s(n);
++	sm = f16_h2s(m);
++	__asm__ volatile ("fmov s0, %w1\n\tfmov s1, %w2\n\tfmov s2, %w3\n\tfmadd s0, s1, s2, s0\n\tfmov %w0, s0"
++	    : "=r"(r) : "r"(sa), "r"(sn), "r"(sm) : "v0", "v1", "v2");
++	ops[0] = a;
++	ops[1] = n;
++	ops[2] = m;
++	/* FPMulAdd: a quiet NaN addend with inf * 0 gives the default NaN */
++	if (f16_isnan(a) && !f16_issnan(a) &&
++	    ((((n & 0x7fff) == 0x7c00) && (m & 0x7fff) == 0) || ((n & 0x7fff) == 0 && (m & 0x7fff) == 0x7c00))) {
++		return 0x7e00;
++	}
++	if (f16_process_nans(ops, 3, &nr)) {
++		return nr;
++	}
++	return f16_s2h(r);
++}
++
++/* FCMP/FCMPE on halves -> NZCV in bits 31:28 */
++static inline uint32_t
++f16_cmp(uint16_t a, uint16_t b, bool signaling)
++{
++	uint32_t sa = f16_h2s(a), sb = f16_h2s(b);
++	uint64_t nzcv;
++	if (signaling) {
++		__asm__ volatile ("fmov s0, %w1\n\tfmov s1, %w2\n\tfcmpe s0, s1\n\tmrs %0, nzcv"
++		    : "=r"(nzcv) : "r"(sa), "r"(sb) : "v0", "v1", "cc");
++	} else {
++		__asm__ volatile ("fmov s0, %w1\n\tfmov s1, %w2\n\tfcmp s0, s1\n\tmrs %0, nzcv"
++		    : "=r"(nzcv) : "r"(sa), "r"(sb) : "v0", "v1", "cc");
++	}
++	return (uint32_t)nzcv & 0xf0000000u;
++}
++
++/* SIMD compares: all ones if the relation holds (false for NaN) */
++enum f16_rel { F16_EQ, F16_GE, F16_GT };
++
++static inline uint16_t
++f16_rel(enum f16_rel rel, uint16_t a, uint16_t b, bool absval)
++{
++	if (absval) {
++		a &= 0x7fff;
++		b &= 0x7fff;
++	}
++	uint32_t f = f16_cmp(a, b, rel != F16_EQ);
++	bool n = f >> 31, z = (f >> 30) & 1, c = (f >> 29) & 1, v = (f >> 28) & 1;
++	bool res;
++	(void)c;
++	switch (rel) {
++	case F16_EQ: res = z; break;
++	case F16_GE: res = (n == v) && !(f == 0x30000000u); break;     /* unordered = 0011 */
++	default:     res = !z && (n == v) && !(f == 0x30000000u); break;
++	}
++	return res ? 0xffff : 0;
++}
++
++/* conversions to integers: kind 0 N, 1 P, 2 M, 3 Z, 4 A; sized 32/64 */
++static inline uint64_t
++f16_toint(uint16_t h, unsigned kind, bool isunsigned, bool is64)
++{
++	uint32_t s = f16_h2s(h);
++	uint64_t r = 0;
++#define F16_CVT(ins) do { \
++	if (is64) __asm__ volatile ("fmov s0, %w1\n\t" ins " %x0, s0" : "=r"(r) : "r"(s) : "v0"); \
++	else      __asm__ volatile ("fmov s0, %w1\n\t" ins " %w0, s0" : "=r"(r) : "r"(s) : "v0"); \
++	} while (0)
++	switch (kind * 2 + (isunsigned ? 1 : 0)) {
++	case 0: F16_CVT("fcvtns"); break;
++	case 1: F16_CVT("fcvtnu"); break;
++	case 2: F16_CVT("fcvtps"); break;
++	case 3: F16_CVT("fcvtpu"); break;
++	case 4: F16_CVT("fcvtms"); break;
++	case 5: F16_CVT("fcvtmu"); break;
++	case 6: F16_CVT("fcvtzs"); break;
++	case 7: F16_CVT("fcvtzu"); break;
++	case 8: F16_CVT("fcvtas"); break;
++	case 9: F16_CVT("fcvtau"); break;
++	}
++#undef F16_CVT
++	if (!is64) {
++		r &= 0xffffffffu;
++	}
++	return r;
++}
++
++/* the same, saturated to 16 bits (SIMD lanes) */
++static inline uint16_t
++f16_toint16(uint16_t h, unsigned kind, bool isunsigned, uint32_t *extra_flags)
++{
++	uint32_t r = (uint32_t)f16_toint(h, kind, isunsigned, false);
++	if (isunsigned) {
++		if (r > 0xffffu) {
++			*extra_flags |= 1u;     /* IOC */
++			return 0xffff;
++		}
++		return (uint16_t)r;
++	}
++	int32_t sr = (int32_t)r;
++	if (sr > 32767) {
++		*extra_flags |= 1u;
++		return 0x7fff;
++	}
++	if (sr < -32768) {
++		*extra_flags |= 1u;
++		return 0x8000;
++	}
++	return (uint16_t)sr;
++}
++
++static inline uint16_t
++f16_fromint(uint64_t v, bool isunsigned, bool is64)
++{
++	uint32_t r;
++	if (!is64) {
++		v = isunsigned ? (uint32_t)v : (uint64_t)(int64_t)(int32_t)v;
++	}
++	if (isunsigned) {
++		__asm__ volatile ("ucvtf s0, %x1\n\tfmov %w0, s0" : "=r"(r) : "r"(v) : "v0");
++	} else {
++		__asm__ volatile ("scvtf s0, %x1\n\tfmov %w0, s0" : "=r"(r) : "r"(v) : "v0");
++	}
++	return f16_s2h(r);
++}
++
++/* ------------------------------------------------------------ registers */
++
++static inline uint16_t
++f16_lane(const struct f16emu_cpu *c, unsigned r, unsigned i)
++{
++	return (uint16_t)(c->v[r][i >> 2] >> (16 * (i & 3)));
++}
++
++static inline void
++f16_set_scalar(struct f16emu_cpu *c, unsigned r, uint16_t h)
++{
++	c->v[r][0] = h;
++	c->v[r][1] = 0;
++}
++
++static inline void
++f16_set_vec(struct f16emu_cpu *c, unsigned r, const uint16_t *lanes, unsigned n)
++{
++	uint64_t w[2] = { 0, 0 };
++	for (unsigned i = 0; i < n; i++) {
++		w[i >> 2] |= (uint64_t)lanes[i] << (16 * (i & 3));
++	}
++	c->v[r][0] = w[0];
++	c->v[r][1] = w[1];
++}
++
++static inline uint64_t
++f16_xreg(const struct f16emu_cpu *c, unsigned r)
++{
++	return r == 31 ? 0 : c->x[r];
++}
++
++static inline void
++f16_set_xreg(struct f16emu_cpu *c, unsigned r, uint64_t v)
++{
++	if (r != 31) {
++		c->x[r] = v;
++	}
++}
++
++static inline bool
++f16_cond(unsigned cond, uint32_t nzcv)
++{
++	bool n = nzcv >> 31, z = (nzcv >> 30) & 1, c = (nzcv >> 29) & 1, v = (nzcv >> 28) & 1, r;
++	switch (cond >> 1) {
++	case 0: r = z; break;
++	case 1: r = c; break;
++	case 2: r = n; break;
++	case 3: r = v; break;
++	case 4: r = c && !z; break;
++	case 5: r = n == v; break;
++	case 6: r = !z && n == v; break;
++	default: r = true; break;
++	}
++	if ((cond & 1) && cond != 15) {
++		r = !r;
++	}
++	return r;
++}
++
++static inline uint16_t
++f16_expand_imm(uint32_t imm8)
++{
++	uint32_t sign = (imm8 >> 7) & 1, b6 = (imm8 >> 6) & 1;
++	uint32_t exp = ((b6 ^ 1) << 4) | (b6 ? 0xc : 0) | ((imm8 >> 4) & 3);
++	return (uint16_t)((sign << 15) | (exp << 10) | ((imm8 & 0xf) << 6));
++}
++
++/* ------------------------------------------------------------- decoders */
++
++#define F16_RD(i)       ((i) & 31)
++#define F16_RN(i)       (((i) >> 5) & 31)
++#define F16_RM(i)       (((i) >> 16) & 31)
++
++/* scalar FP data-processing, ftype = 11 (half) */
++static bool
++f16_scalar_fp(struct f16emu_cpu *c, uint32_t i)
++{
++	unsigned rd = F16_RD(i), rn = F16_RN(i), rm = F16_RM(i);
++	uint16_t a = f16_lane(c, rn, 0), b = f16_lane(c, rm, 0);
++	bool sf = i >> 31;
++
++	if ((i & 0x00000c00u) == 0x00000400u && !sf) {         /* FCCMP(E) */
++		unsigned cond = (i >> 12) & 15;
++		c->nzcv = f16_cond(cond, c->nzcv) ? f16_cmp(a, b, (i >> 4) & 1) : (i & 15u) << 28;
++		return true;
++	}
++	if ((i & 0x00000c00u) == 0x00000c00u && !sf) {         /* FCSEL */
++		unsigned cond = (i >> 12) & 15;
++		f16_set_scalar(c, rd, f16_cond(cond, c->nzcv) ? a : b);
++		return true;
++	}
++	if ((i & 0x00000c00u) == 0x00000800u && !sf) {         /* 2-source */
++		static const int8_t ops[16] = {
++			F16_MUL, F16_DIV, F16_ADD, F16_SUB, F16_MAX, F16_MIN, F16_MAXNM, F16_MINNM,
++			F16_NMUL, -1, -1, -1, -1, -1, -1, -1,
++		};
++		int op = ops[(i >> 12) & 15];
++		if (op < 0) {
++			return false;
++		}
++		f16_set_scalar(c, rd, f16_hop((enum f16_op)op, a, b));
++		return true;
++	}
++	if ((i & 0x00001c00u) == 0x00001000u && !sf) {         /* FMOV immediate */
++		if (((i >> 5) & 31) != 0) {
++			return false;
++		}
++		f16_set_scalar(c, rd, f16_expand_imm((i >> 13) & 0xff));
++		return true;
++	}
++	if ((i & 0x00003c00u) == 0x00002000u && !sf) {         /* FCMP(E) */
++		if (((i >> 14) & 3) != 0 || (i & 7) != 0) {
++			return false;
++		}
++		c->nzcv = f16_cmp(a, (i & 8) ? 0 : b, (i >> 4) & 1);
++		return true;
++	}
++	if ((i & 0x00007c00u) == 0x00004000u && !sf) {         /* 1-source */
++		switch ((i >> 15) & 63) {
++		case 0: f16_set_scalar(c, rd, a); return true;                          /* FMOV */
++		case 1: f16_set_scalar(c, rd, a & 0x7fff); return true;                 /* FABS */
++		case 2: f16_set_scalar(c, rd, a ^ 0x8000); return true;                 /* FNEG */
++		case 3: f16_set_scalar(c, rd, f16_hop(F16_SQRT, a, 0)); return true;
++		case 8: f16_set_scalar(c, rd, f16_hop(F16_RINTN, a, 0)); return true;
++		case 9: f16_set_scalar(c, rd, f16_hop(F16_RINTP, a, 0)); return true;
++		case 10: f16_set_scalar(c, rd, f16_hop(F16_RINTM, a, 0)); return true;
++		case 11: f16_set_scalar(c, rd, f16_hop(F16_RINTZ, a, 0)); return true;
++		case 12: f16_set_scalar(c, rd, f16_hop(F16_RINTA, a, 0)); return true;
++		case 14: f16_set_scalar(c, rd, f16_hop(F16_RINTX, a, 0)); return true;
++		case 15: f16_set_scalar(c, rd, f16_hop(F16_RINTI, a, 0)); return true;
++		default: return false;
++		}
++	}
++	if ((i & 0x0000fc00u) == 0) {                           /* to/from general registers */
++		unsigned rmode = (i >> 19) & 3, opc = (i >> 16) & 7;
++		switch (opc) {
++		case 0: case 1:         /* FCVT{N,P,M,Z}{S,U} */
++			f16_set_xreg(c, rd, f16_toint(a, rmode, opc & 1, sf));
++			return true;
++		case 2: case 3:         /* SCVTF, UCVTF */
++			if (rmode) {
++				return false;
++			}
++			f16_set_scalar(c, rd, f16_fromint(f16_xreg(c, rn), opc & 1, sf));
++			return true;
++		case 4: case 5:         /* FCVTA{S,U} */
++			if (rmode) {
++				return false;
++			}
++			f16_set_xreg(c, rd, f16_toint(a, 4, opc & 1, sf));
++			return true;
++		case 6:                 /* FMOV Wd/Xd, Hn */
++			if (rmode) {
++				return false;
++			}
++			f16_set_xreg(c, rd, a);
++			return true;
++		case 7:                 /* FMOV Hd, Wn/Xn */
++			if (rmode) {
++				return false;
++			}
++			f16_set_scalar(c, rd, (uint16_t)f16_xreg(c, rn));
++			return true;
++		}
++	}
++	return false;
++}
++
++/* one lane of the three-same group; -1 = not an FP16 three-same op */
++static int
++f16_three_same_lane(unsigned u, unsigned a, unsigned opc, uint16_t n, uint16_t m, uint16_t d, uint16_t *r)
++{
++	switch ((u << 4) | (a << 3) | opc) {
++	case 0x00: *r = f16_hop(F16_MAXNM, n, m); return 0;
++	case 0x01: *r = f16_fma(d, n, m, false, false); return 0;      /* FMLA */
++	case 0x02: *r = f16_hop(F16_ADD, n, m); return 0;
++	case 0x03: *r = f16_hop(F16_MULX, n, m); return 0;
++	case 0x04: *r = f16_rel(F16_EQ, n, m, false); return 0;
++	case 0x06: *r = f16_hop(F16_MAX, n, m); return 0;
++	case 0x07: *r = f16_hop(F16_RECPS, n, m); return 0;
++	case 0x08: *r = f16_hop(F16_MINNM, n, m); return 0;
++	case 0x09: *r = f16_fma(d, n, m, true, false); return 0;       /* FMLS */
++	case 0x0a: *r = f16_hop(F16_SUB, n, m); return 0;
++	case 0x0e: *r = f16_hop(F16_MIN, n, m); return 0;
++	case 0x0f: *r = f16_hop(F16_RSQRTS, n, m); return 0;
++	case 0x10: *r = f16_hop(F16_MAXNM, n, m); return 1;            /* pairwise */
++	case 0x12: *r = f16_hop(F16_ADD, n, m); return 1;
++	case 0x13: *r = f16_hop(F16_MUL, n, m); return 0;
++	case 0x14: *r = f16_rel(F16_GE, n, m, false); return 0;
++	case 0x15: *r = f16_rel(F16_GE, n, m, true); return 0;
++	case 0x16: *r = f16_hop(F16_MAX, n, m); return 1;
++	case 0x17: *r = f16_hop(F16_DIV, n, m); return 0;
++	case 0x18: *r = f16_hop(F16_MINNM, n, m); return 1;
++	case 0x1a: *r = f16_hop(F16_ABD, n, m); return 0;
++	case 0x1c: *r = f16_rel(F16_GT, n, m, false); return 0;
++	case 0x1d: *r = f16_rel(F16_GT, n, m, true); return 0;
++	case 0x1e: *r = f16_hop(F16_MIN, n, m); return 1;
++	}
++	return -1;
++}
++
++static bool
++f16_three_same(struct f16emu_cpu *c, uint32_t i, bool scalar)
++{
++	unsigned rd = F16_RD(i), rn = F16_RN(i), rm = F16_RM(i);
++	unsigned u = (i >> 29) & 1, a = (i >> 23) & 1, opc = (i >> 11) & 7;
++	unsigned lanes = scalar ? 1 : ((i >> 30) & 1) ? 8 : 4;
++	uint16_t res[8];
++	unsigned k = (u << 4) | (a << 3) | opc;
++	/* valid: 00-04, 06-0a, 0e, 0f, 10, 12-18, 1a, 1c-1e; pairwise: 10, 12, 16, 18, 1e */
++	static const uint32_t valid = 0x75fdc7dfu, pairwise = 0x41450000u;
++	int kind = (valid >> k) & 1 ? (int)((pairwise >> k) & 1) : -1;
++
++	if (kind < 0 || (scalar && kind == 1)) {
++		return false;
++	}
++	if (scalar) {
++		/* only FMULX, FCMEQ, FRECPS, FRSQRTS, FCMGE, FACGE, FABD, FCMGT, FACGT */
++		if (k != 0x03 && k != 0x04 && k != 0x07 && k != 0x0f && k != 0x14 && k != 0x15 &&
++		    k != 0x1a && k != 0x1c && k != 0x1d) {
++			return false;
++		}
++	}
++	for (unsigned l = 0; l < lanes; l++) {
++		if (kind == 1) {
++			unsigned half = lanes / 2, src = l < half ? rn : rm, j = (l % half) * 2;
++			f16_three_same_lane(u, a, opc, f16_lane(c, src, j), f16_lane(c, src, j + 1), 0, &res[l]);
++		} else {
++			f16_three_same_lane(u, a, opc, f16_lane(c, rn, l), f16_lane(c, rm, l), f16_lane(c, rd, l), &res[l]);
++		}
++	}
++	f16_set_vec(c, rd, res, lanes);
++	return true;
++}
++
++static bool
++f16_two_misc(struct f16emu_cpu *c, uint32_t i, bool scalar, uint32_t *extra_flags)
++{
++	unsigned rd = F16_RD(i), rn = F16_RN(i);
++	unsigned u = (i >> 29) & 1, a = (i >> 23) & 1, opc = (i >> 12) & 31;
++	unsigned lanes = scalar ? 1 : ((i >> 30) & 1) ? 8 : 4;
++	unsigned k = (u << 6) | (a << 5) | opc;
++	uint16_t res[8];
++
++	for (unsigned l = 0; l < lanes; l++) {
++		uint16_t n = f16_lane(c, rn, l), r;
++		switch (k) {
++		case 0x18: r = f16_hop(F16_RINTN, n, 0); break;
++		case 0x19: r = f16_hop(F16_RINTM, n, 0); break;
++		case 0x1a: r = f16_toint16(n, 0, false, extra_flags); break;   /* FCVTNS */
++		case 0x1b: r = f16_toint16(n, 2, false, extra_flags); break;   /* FCVTMS */
++		case 0x1c: r = f16_toint16(n, 4, false, extra_flags); break;   /* FCVTAS */
++		case 0x1d: r = f16_fromint((uint64_t)(int64_t)(int16_t)n, false, true); break;  /* SCVTF */
++		case 0x2c: r = f16_rel(F16_GT, n, 0, false); break;            /* FCMGT #0 */
++		case 0x2d: r = f16_rel(F16_EQ, n, 0, false); break;            /* FCMEQ #0 */
++		case 0x2e: r = f16_rel(F16_GT, 0, n, false); break;            /* FCMLT #0 */
++		case 0x2f: r = n & 0x7fff; break;                              /* FABS */
++		case 0x38: r = f16_hop(F16_RINTP, n, 0); break;
++		case 0x39: r = f16_hop(F16_RINTZ, n, 0); break;
++		case 0x3a: r = f16_toint16(n, 1, false, extra_flags); break;   /* FCVTPS */
++		case 0x3b: r = f16_toint16(n, 3, false, extra_flags); break;   /* FCVTZS */
++		case 0x3d: r = f16_hop(F16_RECPE, n, 0); break;
++		case 0x58: r = f16_hop(F16_RINTA, n, 0); break;
++		case 0x59: r = f16_hop(F16_RINTX, n, 0); break;
++		case 0x5a: r = f16_toint16(n, 0, true, extra_flags); break;    /* FCVTNU */
++		case 0x5b: r = f16_toint16(n, 2, true, extra_flags); break;    /* FCVTMU */
++		case 0x5c: r = f16_toint16(n, 4, true, extra_flags); break;    /* FCVTAU */
++		case 0x5d: r = f16_fromint(n, true, true); break;              /* UCVTF */
++		case 0x6c: r = f16_rel(F16_GE, n, 0, false); break;            /* FCMGE #0 */
++		case 0x6d: r = f16_rel(F16_GE, 0, n, false); break;            /* FCMLE #0 */
++		case 0x6f: r = n ^ 0x8000; break;                              /* FNEG */
++		case 0x79: r = f16_hop(F16_RINTI, n, 0); break;
++		case 0x7a: r = f16_toint16(n, 1, true, extra_flags); break;    /* FCVTPU */
++		case 0x7b: r = f16_toint16(n, 3, true, extra_flags); break;    /* FCVTZU */
++		case 0x7d: r = f16_hop(F16_RSQRTE, n, 0); break;
++		case 0x7f: r = f16_hop(F16_SQRT, n, 0); break;
++		default: return false;
++		}
++		if (scalar && (k == 0x18 || k == 0x19 || k == 0x2f || k == 0x38 || k == 0x39 ||
++		    k == 0x58 || k == 0x59 || k == 0x6f || k == 0x79 || k == 0x7f)) {
++			return false;   /* no scalar SIMD form (those are the FP 1-source ones) */
++		}
++		res[l] = r;
++	}
++	f16_set_vec(c, rd, res, lanes);
++	return true;
++}
++
++static bool
++f16_by_element(struct f16emu_cpu *c, uint32_t i, bool scalar)
++{
++	unsigned rd = F16_RD(i), rn = F16_RN(i), rm = (i >> 16) & 15;
++	unsigned u = (i >> 29) & 1, opc = (i >> 12) & 15;
++	unsigned idx = (((i >> 11) & 1) << 2) | (((i >> 21) & 1) << 1) | ((i >> 20) & 1);
++	unsigned lanes = scalar ? 1 : ((i >> 30) & 1) ? 8 : 4;
++	uint16_t res[8], m = f16_lane(c, rm, idx);
++
++	for (unsigned l = 0; l < lanes; l++) {
++		uint16_t n = f16_lane(c, rn, l), d = f16_lane(c, rd, l);
++		if (opc == 1 && !u) {
++			res[l] = f16_fma(d, n, m, false, false);
++		} else if (opc == 5 && !u) {
++			res[l] = f16_fma(d, n, m, true, false);
++		} else if (opc == 9) {
++			res[l] = f16_hop(u ? F16_MULX : F16_MUL, n, m);
++		} else {
++			return false;
++		}
++	}
++	f16_set_vec(c, rd, res, lanes);
++	return true;
++}
++
++/* reduction op for pairwise scalar and across-lanes: o1, opcode */
++static int
++f16_reduce_op(unsigned o1, unsigned opc)
++{
++	if (opc == 0x0c) {
++		return o1 ? F16_MINNM : F16_MAXNM;
++	}
++	if (opc == 0x0f) {
++		return o1 ? F16_MIN : F16_MAX;
++	}
++	if (opc == 0x0d && !o1) {
++		return F16_ADD;
++	}
++	return -1;
++}
++
++static uint16_t
++f16_reduce(enum f16_op op, const uint16_t *v, unsigned n)
++{
++	if (n == 1) {
++		return v[0];
++	}
++	uint16_t lo = f16_reduce(op, v, n / 2), hi = f16_reduce(op, v + n / 2, n / 2);
++	return f16_hop(op, lo, hi);
++}
++
++/* ------------------------------------------------------------------ step */
++
++/*
++ * Executes instruction i if it is one of the covered FP16 instructions.
++ * Returns true with the registers, FPSR and NZCV updated (the caller moves
++ * the PC), false with nothing changed.
++ */
++static inline bool
++f16emu_step(struct f16emu_cpu *c, uint32_t i)
++{
++	struct f16emu_cpu save = *c;
++	struct f16emu_fpu fpu;
++	uint32_t extra = 0;
++	bool ok = false;
++
++	f16_fpu_enter(&fpu, c->fpcr);
++	if ((i & 0x7fe00000u) == 0x1ee00000u) {
++		ok = f16_scalar_fp(c, i);
++	} else if ((i & 0xffc00000u) == 0x1fc00000u) {         /* FMADD & co */
++		bool o1 = (i >> 21) & 1, o0 = (i >> 15) & 1;
++		uint16_t n = f16_lane(c, F16_RN(i), 0), m = f16_lane(c, F16_RM(i), 0);
++		uint16_t a = f16_lane(c, (i >> 10) & 31, 0);
++		/* FMADD a+nm, FMSUB a-nm, FNMADD -a-nm, FNMSUB -a+nm */
++		f16_set_scalar(c, F16_RD(i), f16_fma(a, n, m, o0 != o1, o1));
++		ok = true;
++	} else if ((i & 0x9f60c400u) == 0x0e400400u) {
++		ok = f16_three_same(c, i, false);
++	} else if ((i & 0xdf60c400u) == 0x5e400400u) {
++		ok = f16_three_same(c, i, true);
++	} else if ((i & 0x9f7e0c00u) == 0x0e780800u) {
++		ok = f16_two_misc(c, i, false, &extra);
++	} else if ((i & 0xdf7e0c00u) == 0x5e780800u) {
++		ok = f16_two_misc(c, i, true, &extra);
++	} else if ((i & 0x9fc00400u) == 0x0f000000u) {
++		ok = f16_by_element(c, i, false);
++	} else if ((i & 0xdfc00400u) == 0x5f000000u) {
++		ok = f16_by_element(c, i, true);
++	} else if ((i & 0xff7e0c00u) == 0x5e300800u) {         /* pairwise scalar */
++		int op = f16_reduce_op((i >> 23) & 1, (i >> 12) & 31);
++		if (op >= 0) {
++			uint16_t v2[2] = { f16_lane(c, F16_RN(i), 0), f16_lane(c, F16_RN(i), 1) };
++			f16_set_scalar(c, F16_RD(i), f16_reduce((enum f16_op)op, v2, 2));
++			ok = true;
++		}
++	} else if ((i & 0xbf7e0c00u) == 0x0e300800u) {         /* across lanes */
++		int op = f16_reduce_op((i >> 23) & 1, (i >> 12) & 31);
++		if (op >= 0 && op != F16_ADD) {
++			unsigned lanes = ((i >> 30) & 1) ? 8 : 4;
++			uint16_t v8[8];
++			for (unsigned l = 0; l < lanes; l++) {
++				v8[l] = f16_lane(c, F16_RN(i), l);
++			}
++			f16_set_scalar(c, F16_RD(i), f16_reduce((enum f16_op)op, v8, lanes));
++			ok = true;
++		}
++	} else if ((i & 0x9ff8fc00u) == 0x0f00fc00u) {         /* FMOV Vd.<4H|8H>, #imm */
++		unsigned lanes = ((i >> 30) & 1) ? 8 : 4;
++		uint16_t h = f16_expand_imm((((i >> 16) & 7) << 5) | ((i >> 5) & 31)), v8[8];
++		for (unsigned l = 0; l < lanes; l++) {
++			v8[l] = h;
++		}
++		f16_set_vec(c, F16_RD(i), v8, lanes);
++		ok = true;
++	}
++	uint32_t flags = f16_fpu_leave(&fpu);
++	if (!ok) {
++		*c = save;
++		return false;
++	}
++	c->fpsr |= flags | extra;
++	return true;
++}
++
++#endif /* _ARM64_HEROLTE_FP16EMU_CORE_H_ */
