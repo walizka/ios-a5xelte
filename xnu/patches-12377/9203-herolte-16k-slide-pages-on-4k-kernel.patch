@@ -1,0 +1,217 @@
+--- a/osfmk/vm/vm_shared_region_pager.c
++++ b/osfmk/vm/vm_shared_region_pager.c
+@@ -480,6 +480,76 @@
+  * Handles page-in requests from VM.
+  */
+ int shared_region_pager_data_request_debug = 0;
++
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++/*
++ * 4 KiB kernel, 16 KiB slide pages (dyld cache slide info v5, iOS 18 and
++ * 26): the loop below assumed slide pages no larger than a VM page, so it
++ * copied 16 KiB out of and into single 4 KiB pages and walked the rebase
++ * chain over the next 12 KiB of physical memory (boot 26k6: the chain ran
++ * off the physical aperture in vm_shared_region_slide_page). Here one slide
++ * page is assembled from its four source pages, one busy page at a time,
++ * slid in a kernel buffer, and only the requested quarter is copied out.
++ */
++uint64_t shared_region_pager_bigslide = 0;
++
++static kern_return_t
++srp_copy_src_page(vm_object_t src_top_object, vm_object_offset_t off,
++    void *out, struct vm_object_fault_info *fi, int interruptible)
++{
++	vm_page_t               src_page, top_page;
++	vm_object_t             obj;
++	vm_prot_t               prot;
++	kern_return_t           error_code;
++	vm_fault_return_t       vmfr;
++
++retry:
++	vm_page_grab_prime();
++	vm_object_lock(src_top_object);
++	vm_object_paging_begin(src_top_object);
++	error_code = 0;
++	prot = VM_PROT_READ;
++	src_page = VM_PAGE_NULL;
++	top_page = VM_PAGE_NULL;
++	vmfr = vm_fault_page(src_top_object, off, VM_PROT_READ, FALSE, FALSE,
++	    &prot, &src_page, &top_page, NULL, &error_code, FALSE, fi, NULL);
++	switch (vmfr) {
++	case VM_FAULT_SUCCESS:
++		break;
++	case VM_FAULT_RETRY:
++		goto retry;
++	case VM_FAULT_MEMORY_SHORTAGE:
++		if (vm_page_wait(interruptible)) {
++			goto retry;
++		}
++		return MACH_SEND_INTERRUPTED;
++	case VM_FAULT_INTERRUPTED:
++		return MACH_SEND_INTERRUPTED;
++	case VM_FAULT_BUSY:
++		return KERN_ALREADY_WAITING;
++	case VM_FAULT_SUCCESS_NO_VM_PAGE:
++		vm_object_paging_end(src_top_object);
++		vm_object_unlock(src_top_object);
++		return KERN_MEMORY_ERROR;
++	default:
++		return error_code ? error_code : KERN_MEMORY_ERROR;
++	}
++	obj = VM_PAGE_OBJECT(src_page);
++	bcopy((const void *)phystokv((pmap_paddr_t)VM_PAGE_GET_PHYS_PAGE(src_page) << PAGE_SHIFT),
++	    out, PAGE_SIZE);
++	vm_page_wakeup_done(obj, src_page);
++	vm_object_paging_end(obj);
++	vm_object_unlock(obj);
++	if (top_page != VM_PAGE_NULL) {
++		vm_object_lock(src_top_object);
++		VM_PAGE_FREE(top_page);
++		vm_object_paging_end(src_top_object);
++		vm_object_unlock(src_top_object);
++	}
++	return KERN_SUCCESS;
++}
++#endif /* ARM64_BOARD_CONFIG_A5XELTE */
++
+ kern_return_t
+ shared_region_pager_data_request(
+ 	memory_object_t         mem_obj,
+@@ -511,6 +581,12 @@
+ 	struct vm_object_fault_info     fault_info;
+ 	mach_vm_offset_t        slide_start_address;
+ 	u_int32_t                               slide_info_page_size;
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++	uint8_t                 *big_buf = NULL;
++	uint64_t                big_index = UINT64_MAX;
++	u_int32_t               big_size = 0;
++	boolean_t               src_released;
++#endif
+ 
+ 	PAGER_DEBUG(PAGER_ALL, ("shared_region_pager_data_request: %p, %llx, %x, %x\n", mem_obj, offset, length, protection_required));
+ 
+@@ -703,6 +779,102 @@
+ 		assert(src_page_object->paging_in_progress > 0);
+ 		vm_object_unlock(src_page_object);
+ 
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++		src_released = FALSE;
++		if (slide_info_page_size > PAGE_SIZE &&
++		    (slide_info_page_size % PAGE_SIZE) == 0) {
++			vm_object_offset_t obo = offset + cur_offset + pager->srp_backing_offset;
++
++			if (obo < pager->srp_slide_info->si_start ||
++			    obo >= pager->srp_slide_info->si_end) {
++				bcopy((const char *)src_vaddr, (char *)dst_vaddr, PAGE_SIZE);
++				shared_region_pager_copied++;
++			} else {
++				vm_object_offset_t osr = obo - pager->srp_slide_info->si_start;
++				vm_object_offset_t sub = osr % slide_info_page_size;
++				uint64_t sidx = osr / slide_info_page_size;
++
++				if (big_buf == NULL) {
++					big_size = slide_info_page_size;
++					big_buf = kalloc_data(big_size, Z_WAITOK);
++				}
++				if (big_buf == NULL) {
++					kr = KERN_RESOURCE_SHORTAGE;
++				} else if (sidx == big_index) {
++					/* this slide page was assembled and slid for an earlier quarter */
++					kr = KERN_SUCCESS;
++				} else {
++					vm_object_offset_t q;
++
++					big_index = UINT64_MAX;
++					bcopy((const char *)src_vaddr, big_buf + sub, PAGE_SIZE);
++					/* release our busy page before faulting its neighbours */
++					vm_object_lock(src_page_object);
++					vm_page_wakeup_done(src_page_object, src_page);
++					src_page = VM_PAGE_NULL;
++					vm_object_paging_end(src_page_object);
++					vm_object_unlock(src_page_object);
++					if (top_page != VM_PAGE_NULL) {
++						vm_object_lock(src_top_object);
++						VM_PAGE_FREE(top_page);
++						vm_object_paging_end(src_top_object);
++						vm_object_unlock(src_top_object);
++						top_page = VM_PAGE_NULL;
++					}
++					src_released = TRUE;
++					kr = KERN_SUCCESS;
++					for (q = 0; q < slide_info_page_size && kr == KERN_SUCCESS; q += PAGE_SIZE) {
++						if (q == sub) {
++							continue;
++						}
++						kr = srp_copy_src_page(src_top_object, obo - sub + q,
++						    big_buf + q, &fault_info, interruptible);
++						if (kr == KERN_MEMORY_ERROR) {
++							/* past the end of the file: no chain reaches it */
++							bzero(big_buf + q, PAGE_SIZE);
++							kr = KERN_SUCCESS;
++						}
++					}
++					if (kr == KERN_SUCCESS) {
++						kr = vm_shared_region_slide_page(pager->srp_slide_info,
++						    (vm_offset_t)big_buf,
++						    (mach_vm_offset_t)(osr - sub + slide_start_address),
++						    (uint32_t)sidx,
++#if __has_feature(ptrauth_calls)
++						    pager->srp_slide_info->si_ptrauth ? pager->srp_jop_key : 0
++#else
++						    0
++#endif
++						    );
++					}
++					if (kr == KERN_SUCCESS) {
++						big_index = sidx;
++						shared_region_pager_bigslide++;
++					}
++				}
++				if (kr == KERN_SUCCESS) {
++					bcopy(big_buf + sub, (char *)dst_vaddr, PAGE_SIZE);
++					shared_region_pager_slid++;
++				} else {
++					printf("shared_region_pager: 16K slide page %llu (quarter 0x%llx) failed: %d\n",
++					    sidx, (uint64_t)sub, kr);
++					if (panic_on_dyld_issue) {
++						panic("%s(): shared region slide error %d", __func__, kr);
++					}
++					shared_region_pager_slid_error++;
++					retval = (kr == MACH_SEND_INTERRUPTED) ? kr : KERN_MEMORY_ERROR;
++				}
++			}
++			if (src_released) {
++				if (retval != KERN_SUCCESS) {
++					goto done;
++				}
++				continue;
++			}
++			goto src_cleanup;
++		}
++#endif /* ARM64_BOARD_CONFIG_A5XELTE */
++
+ 		/*
+ 		 * Process the original contents of the source page
+ 		 * into the destination page.
+@@ -789,6 +961,9 @@
+ 			shared_region_pager_slid++;
+ 		}
+ 
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++src_cleanup:
++#endif
+ 		assert(VM_PAGE_OBJECT(src_page) == src_page_object);
+ 		assert(src_page->vmp_busy);
+ 		assert(src_page_object->paging_in_progress > 0);
+@@ -844,6 +1019,11 @@
+ 	if (src_top_object != VM_OBJECT_NULL) {
+ 		vm_object_deallocate(src_top_object);
+ 	}
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++	if (big_buf != NULL) {
++		kfree_data(big_buf, big_size);
++	}
++#endif
+ 	return retval;
+ }
+ 
