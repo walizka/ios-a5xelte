@@ -1,0 +1,31 @@
+beyond1lte 0441: ACPM: no flag clear before sending, 500 ms for the answer, answer matched by id too
+
+diff --git a/bsd/dev/beyond1lte_gpu.c b/bsd/dev/beyond1lte_gpu.c
+index 36cafb7..81005e8 100644
+--- a/bsd/dev/beyond1lte_gpu.c
++++ b/bsd/dev/beyond1lte_gpu.c
+@@ -424,14 +424,13 @@ acpm_dvfs_call(uint32_t cmd[4])
+ 		acpm_seq = 1;
+ 	}
+ 	cmd[0] = (cmd[0] & ~(0x3fu << 16)) | (acpm_seq << 16);
+-	*(volatile uint32_t *)(acpm_mbox + 0x20) = 1u << id;   /* INTCR1: an old answer's flag off */
+ 	for (unsigned k = 0; k < 4; k++) {
+ 		acpm_wr(tx_base + size * front + 4 * k, cmd[k]);
+ 	}
+ 	acpm_wr(tx_front, next);
+ 	*(volatile uint32_t *)(acpm_mbox + 0x08) = (1u << id) << 16;   /* INTGR0: to the APM */
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+-	for (int t = 0; t < 5000; t++) {
++	for (int t = 0; t < 50000; t++) {      /* 0441: 500 ms (in 0439 the flag came up later than 50 ms) */
+ 		/*
+ 		 * 0440: a one-slot queue's pointers never move ((0 + 1) % 1 = 0: boot ios30, tx/rx front and rear 0
+ 		 * after every exchange) while INTSR1 bit 5 did come up: the answer is in the slot, flagged only by
+@@ -439,7 +438,7 @@ acpm_dvfs_call(uint32_t cmd[4])
+ 		 */
+ 		if (len == 1 && (*(volatile uint32_t *)(acpm_mbox + 0x28) & (1u << id)) != 0) {
+ 			uint32_t w0 = acpm_rd(rx_base);
+-			if (((w0 >> 16) & 0x3f) == acpm_seq) {
++			if (((w0 >> 16) & 0x3f) == acpm_seq || (w0 & 0xffff) == (cmd[0] & 0xffff)) {   /* 0441: or our id */
+ 				for (unsigned k = 0; k < 4; k++) {
+ 					cmd[k] = acpm_rd(rx_base + 4 * k);
+ 				}
