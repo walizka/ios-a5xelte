@@ -1,0 +1,146 @@
+diff --git a/bsd/dev/herolte_drop.c b/bsd/dev/herolte_drop.c
+index 314a05a..d28e9f1 100644
+--- a/bsd/dev/herolte_drop.c
++++ b/bsd/dev/herolte_drop.c
+@@ -168,6 +168,133 @@ hdrop_keybags(void)
+ 	printf("HEROLTE DROP: made %s: %d\n", HDROP_SYSBAG, error);
+ }
+ 
++/*
++ * The iOS 26 root has no migration or Setup state: DataMigration runs on
++ * every boot (backboardd shows its progress bar and holds SpringBoard) and
++ * its SpringBoard migrator plugin hangs until the userspace watchdog panics
++ * the kernel (boot 26k10f); after it Setup would start. Write what
++ * tools/herolte-tune-ios-root.sh puts into staged roots, once: the
++ * migration's LastSystemVersion (this root's build), Setup complete, no
++ * SpringBoard watchdogs, no cloud configuration UI. Owned by mobile.
++ */
++#define HDROP_PREFS     "/private/var/mobile/Library/Preferences/"
++#define HDROP_PL_HEAD   "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" \
++	"<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n" \
++	"<plist version=\"1.0\"><dict>"
++#define HDROP_PL_TAIL   "</dict></plist>\n"
++
++static char hdrop_prefbuf[2048];
++
++static int
++hdrop_write_file(const char *path, const char *data, size_t len, uid_t uid, vfs_context_t ctx)
++{
++	vnode_t vp = NULLVP;
++	struct vnode_attr va;
++	int error, resid = 0;
++
++	error = vnode_open(path, FWRITE | O_CREAT | O_TRUNC, 0600, 0, &vp, ctx);
++	if (error != 0) {
++		return error;
++	}
++	error = vn_rdwr(UIO_WRITE, vp, (caddr_t)(uintptr_t)data, (int)len, 0, UIO_SYSSPACE, IO_UNIT,
++	    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++	if (error == 0) {
++		VATTR_INIT(&va);
++		VATTR_SET(&va, va_uid, uid);
++		VATTR_SET(&va, va_gid, uid);
++		error = vnode_setattr(vp, &va, ctx);
++	}
++	vnode_close(vp, FWRITE, ctx);
++	return error;
++}
++
++/* ProductBuildVersion from SystemVersion.plist (XML on iOS), or "" */
++static void
++hdrop_build_version(char *out, size_t outlen, vfs_context_t ctx)
++{
++	static const char key[] = "<key>ProductBuildVersion</key>";
++	vnode_t vp = NULLVP;
++	int resid = 0;
++	size_t n, i, j;
++
++	out[0] = '\0';
++	if (vnode_open("/System/Library/CoreServices/SystemVersion.plist", FREAD, 0, 0, &vp, ctx) != 0) {
++		return;
++	}
++	bzero(hdrop_prefbuf, sizeof(hdrop_prefbuf));
++	(void)vn_rdwr(UIO_READ, vp, (caddr_t)hdrop_prefbuf, (int)sizeof(hdrop_prefbuf) - 1, 0, UIO_SYSSPACE, 0,
++	    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++	vnode_close(vp, FREAD, ctx);
++	n = strlen(hdrop_prefbuf);
++	for (i = 0; i + sizeof(key) - 1 <= n; i++) {
++		if (strncmp(hdrop_prefbuf + i, key, sizeof(key) - 1) == 0) {
++			break;
++		}
++	}
++	if (i + sizeof(key) - 1 > n) {
++		return;
++	}
++	for (i += sizeof(key) - 1; i < n && hdrop_prefbuf[i] != '>'; i++) {
++		;                       /* to the end of <string> */
++	}
++	for (i++, j = 0; i < n && hdrop_prefbuf[i] != '<' && j + 1 < outlen; i++) {
++		char c = hdrop_prefbuf[i];
++		if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
++			out[j++] = c;
++		}
++	}
++	out[j] = '\0';
++}
++
++static void
++hdrop_prefs(void)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t vp = NULLVP;
++	char build[16];
++	int error, len;
++
++	if (vnode_open(HDROP_PREFS "com.apple.purplebuddy.plist", FREAD, 0, 0, &vp, ctx) == 0) {
++		vnode_close(vp, FREAD, ctx);
++		return;                 /* done before (or set up for real) */
++	}
++	hdrop_build_version(build, sizeof(build), ctx);
++	if (build[0] == '\0') {
++		printf("HEROLTE DROP: no ProductBuildVersion, prefs left alone\n");
++		return;
++	}
++
++	len = snprintf(hdrop_prefbuf, sizeof(hdrop_prefbuf), HDROP_PL_HEAD
++	    "<key>LastSystemVersion</key><string>%s</string>"
++	    "<key>DMUserDataDisposition</key><dict><key>EraseIsRapidReturnToService</key><false/>"
++	    "<key>SyntheticDidUpgrade</key><false/><key>buildVersion</key><string>%s</string></dict>"
++	    HDROP_PL_TAIL, build, build);
++	error = hdrop_write_file(HDROP_PREFS "com.apple.migration.plist", hdrop_prefbuf, (size_t)len, 501, ctx);
++	printf("HEROLTE DROP: migration LastSystemVersion %s: %d\n", build, error);
++
++	len = snprintf(hdrop_prefbuf, sizeof(hdrop_prefbuf), HDROP_PL_HEAD
++	    "<key>BKNoWatchdogs</key><true/>"
++	    "<key>FBLaunchWatchdogExceptions</key><dict><key>com.apple.purplebuddy</key><real>100</real></dict>"
++	    "<key>MCForceShowCloudConfigurationUI</key><false/>"
++	    "<key>SBLastSystemVersion</key><string>%s</string>"
++	    HDROP_PL_TAIL, build);
++	error = hdrop_write_file(HDROP_PREFS "com.apple.springboard.plist", hdrop_prefbuf, (size_t)len, 501, ctx);
++	printf("HEROLTE DROP: springboard prefs: %d\n", error);
++
++	len = snprintf(hdrop_prefbuf, sizeof(hdrop_prefbuf), "%s", HDROP_PL_HEAD
++	    "<key>LockdownActivationIndicatesCloudConfigurationAvailable</key><false/>" HDROP_PL_TAIL);
++	error = hdrop_write_file(HDROP_PREFS "com.apple.managedconfiguration.notbackedup.plist", hdrop_prefbuf,
++	    (size_t)len, 501, ctx);
++	printf("HEROLTE DROP: managedconfiguration prefs: %d\n", error);
++
++	/* last: it is the "done" mark */
++	len = snprintf(hdrop_prefbuf, sizeof(hdrop_prefbuf), "%s", HDROP_PL_HEAD
++	    "<key>SetupDone</key><true/><key>SetupFinishedAllSteps</key><true/>"
++	    "<key>SetupVersion</key><integer>11</integer><key>daemonizeNeedsToRun</key><false/>" HDROP_PL_TAIL);
++	error = hdrop_write_file(HDROP_PREFS "com.apple.purplebuddy.plist", hdrop_prefbuf, (size_t)len, 501, ctx);
++	printf("HEROLTE DROP: Setup done: %d\n", error);
++}
++
+ /* Write size bytes at payload offset data into path. */
+ static int
+ hdrop_file(struct hdrop_reader *r, const char *path, int mode, uint64_t data, uint64_t size,
+@@ -255,6 +382,7 @@ hdrop_thread(__unused void *arg, __unused wait_result_t wr)
+ 		if (rootvnode != NULLVP && vnode_mount(rootvnode) != NULL &&
+ 		    !vfs_isrdonly(vnode_mount(rootvnode))) {
+ 			hdrop_keybags();
++			hdrop_prefs();
+ 			hdrop_install();
+ 			return;
+ 		}
