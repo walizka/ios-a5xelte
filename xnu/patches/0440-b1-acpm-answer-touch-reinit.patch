@@ -1,0 +1,75 @@
+beyond1lte 0440: ACPM answers from the one-slot queue (mailbox flag); touch IC init again after any failed read, never given up
+
+diff --git a/bsd/dev/beyond1lte_gpu.c b/bsd/dev/beyond1lte_gpu.c
+index 726e6d4..36cafb7 100644
+--- a/bsd/dev/beyond1lte_gpu.c
++++ b/bsd/dev/beyond1lte_gpu.c
+@@ -424,6 +424,7 @@ acpm_dvfs_call(uint32_t cmd[4])
+ 		acpm_seq = 1;
+ 	}
+ 	cmd[0] = (cmd[0] & ~(0x3fu << 16)) | (acpm_seq << 16);
++	*(volatile uint32_t *)(acpm_mbox + 0x20) = 1u << id;   /* INTCR1: an old answer's flag off */
+ 	for (unsigned k = 0; k < 4; k++) {
+ 		acpm_wr(tx_base + size * front + 4 * k, cmd[k]);
+ 	}
+@@ -431,6 +432,26 @@ acpm_dvfs_call(uint32_t cmd[4])
+ 	*(volatile uint32_t *)(acpm_mbox + 0x08) = (1u << id) << 16;   /* INTGR0: to the APM */
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+ 	for (int t = 0; t < 5000; t++) {
++		/*
++		 * 0440: a one-slot queue's pointers never move ((0 + 1) % 1 = 0: boot ios30, tx/rx front and rear 0
++		 * after every exchange) while INTSR1 bit 5 did come up: the answer is in the slot, flagged only by
++		 * the mailbox. Take it from there when its sequence number is ours.
++		 */
++		if (len == 1 && (*(volatile uint32_t *)(acpm_mbox + 0x28) & (1u << id)) != 0) {
++			uint32_t w0 = acpm_rd(rx_base);
++			if (((w0 >> 16) & 0x3f) == acpm_seq) {
++				for (unsigned k = 0; k < 4; k++) {
++					cmd[k] = acpm_rd(rx_base + 4 * k);
++				}
++				*(volatile uint32_t *)(acpm_mbox + 0x20) = 1u << id;   /* INTCR1 */
++				return true;
++			}
++			static unsigned odd;
++			if (odd++ < 4) {
++				printf("B1 DVFS: answer flagged, slot holds %#x %#x %#x %#x (seq %u wanted)\n", w0,
++				    acpm_rd(rx_base + 4), acpm_rd(rx_base + 8), acpm_rd(rx_base + 12), acpm_seq);
++			}
++		}
+ 		uint32_t rear = acpm_rd(rx_rear), rfront = acpm_rd(rx_front);
+ 		if (rear < len && rfront < len) {
+ 			for (uint32_t i = rear; i != rfront; i = (i + 1) % len) {
+diff --git a/bsd/dev/beyond1lte_touch.c b/bsd/dev/beyond1lte_touch.c
+index eb895d0..55ef640 100644
+--- a/bsd/dev/beyond1lte_touch.c
++++ b/bsd/dev/beyond1lte_touch.c
+@@ -440,8 +440,10 @@ bt_thread(__unused void *arg, __unused wait_result_t wr)
+ 	for (;;) {
+ 		if (!ready) {
+ 			if (attempt >= 8) {
+-				printf("B1 TOUCH: giving up after %u attempts\n", attempt);
+-				return;
++				printf("B1 TOUCH: %u attempts failed; trying again in 5 s\n", attempt);
++				attempt = 0;                    /* 0440: never give touch up for good */
++				bt_msleep(5000);
++				continue;
+ 			}
+ 			ready = bt_init(++attempt);
+ 			if (!ready) {
+@@ -534,11 +536,14 @@ bt_thread(__unused void *arg, __unused wait_result_t wr)
+ 		}
+ 		if (ok) {
+ 			failures = 0;
+-		} else if (++failures >= 3) {
++		} else if (++failures >= 1) {  /* 0440: the IC stopped reporting after failed reads (ios30): init at once */
+ 			bt_release_all();
+ 			ready = false;
+ 			attempt = 0;
+-			printf("B1 TOUCH: 3 transfer failures, re-init\n");
++			static unsigned reinits;
++			if (reinits++ < 40) {
++				printf("B1 TOUCH: transfer failed, init again (%u)\n", reinits);
++			}
+ 		}
+ 		bt_msleep(bt_alive != 0 ? 1 : 10);     /* (a line stuck low still leaves 1 ms between reads) */
+ 		if (bt_irq_told < 3 && bt_irq_seen >= 100) {
