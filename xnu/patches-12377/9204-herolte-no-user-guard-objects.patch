@@ -1,0 +1,20 @@
+--- a/osfmk/vm/vm_map_store.c
++++ b/osfmk/vm/vm_map_store.c
+@@ -1768,6 +1768,17 @@
+ 	vm_map_size_t           size,
+ 	vm_map_offset_t         mask)
+ {
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++	/*
++	 * HEROLTE/A5XELTE: no guard objects in user maps. On the 4 KiB kernel
++	 * iOS 26's processes died at once with OS_REASON_MTE_FAIL code 0x39
++	 * (KERN_INVALID_GUARD_OBJECT_SLOT from vm_fault: launchd, SpringBoard,
++	 * backboardd and others, boot 26k7). Plain VM entries, as before 12377.
++	 */
++	if (map->pmap != kernel_pmap) {
++		return true;
++	}
++#endif /* ARM64_BOARD_CONFIG_A5XELTE */
+ 	/*
+ 	 * Various things that do not support or do not need guard objects:
+ 	 *
