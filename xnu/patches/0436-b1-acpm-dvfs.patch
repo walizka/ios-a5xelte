@@ -1,0 +1,165 @@
+beyond1lte 0436: CPU and GPU clocks and voltages through ACPM (DVFS IPC channel 5): little 1.95, mid 2.1, big 2.3 GHz, GPU 455 MHz
+
+diff --git a/bsd/dev/beyond1lte_gpu.c b/bsd/dev/beyond1lte_gpu.c
+index ce3343e..32c96ef 100644
+--- a/bsd/dev/beyond1lte_gpu.c
++++ b/bsd/dev/beyond1lte_gpu.c
+@@ -282,7 +282,7 @@ bg_pll_set(uint32_t con_value)
+ static void
+ bg_clock_setup(void)
+ {
+-	int mhz = 455;
++	int mhz = 0;                                    /* 0436: off by default, ACPM sets the GPU clock */
+ 	PE_parse_boot_argn("b1gpu_mhz", &mhz, sizeof(mhz));
+ 	bg_cmu = ml_io_map(BG_CMU_CMU_PA, 0x1000);
+ 	bg_cmu_g3d = ml_io_map(BG_CMU_G3D_PA, 0x2000);
+@@ -343,6 +343,141 @@ bg_clock_fallback(void)
+ 	}
+ }
+ 
++/*
++ * 0436: clocks AND voltages through ACPM, the APM firmware S-Boot leaves running, as Samsung's kernel does
++ * (drivers/soc/samsung/acpm/acpm_ipc.c, cal-if/acpm_dvfs.c; exynos9820.dts: AP2APM mailbox 0x15900000, APM SRAM
++ * 0x2039000, initdata at +0x7000, DVFS on IPC channel 5). The cores ran at S-Boot's 1.05/1.22/1.38 GHz and the
++ * GPU at 156 MHz (boot ios25): every core busy for 5 s to open Settings. A request is four words
++ * {id, kHz, 0 = FREQ_REQ, 0} with a sequence number in word 0 bits 21:16, into the channel's AP->APM queue
++ * (ipc_channel.ch.rx_*), the APM told through INTGR0 bit (16 + channel id); the answer comes back in the
++ * APM->AP queue (ch.tx_*), INTSR1 bit (channel id). Ids: cpucl0 2, cpucl1 3, cpucl2 4, g3d 10.
++ * boot-args b1dvfs=0 (off), b1_cl0/b1_cl1/b1_cl2/b1_g3d = kHz.
++ */
++#define ACPM_MBOX_PA        0x15900000u
++#define ACPM_SRAM_PA        0x02039000u
++#define ACPM_SRAM_SIZE      0x30000u
++#define ACPM_INITDATA       0x7000u
++#define ACPM_CH_DVFS        5u
++#define ACPM_CH_SIZE        72u                 /* struct ipc_channel */
++static vm_offset_t acpm_sram, acpm_mbox;
++static uint32_t acpm_seq;
++
++static uint32_t
++acpm_rd(uint32_t off)
++{
++	return *(volatile uint32_t *)(acpm_sram + off);
++}
++
++static void
++acpm_wr(uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(acpm_sram + off) = v;
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++/* One request on the DVFS channel, its answer in cmd. False: no queue, or no answer in 50 ms. */
++static bool
++acpm_dvfs_call(uint32_t cmd[4])
++{
++	uint32_t init = ACPM_INITDATA;
++	uint32_t channels = acpm_rd(init + 8), ap_max = acpm_rd(init + 24);
++	if (ap_max <= ACPM_CH_DVFS || ap_max > 32 || channels == 0 || channels >= ACPM_SRAM_SIZE) {
++		return false;
++	}
++	uint32_t ch = channels + ACPM_CH_DVFS * ACPM_CH_SIZE;
++	uint32_t id = acpm_rd(ch), len = acpm_rd(ch + 52), size = acpm_rd(ch + 56);
++	uint32_t tx_rear = acpm_rd(ch + 16), tx_front = acpm_rd(ch + 20), tx_base = acpm_rd(ch + 24);
++	uint32_t rx_rear = acpm_rd(ch + 40), rx_front = acpm_rd(ch + 44), rx_base = acpm_rd(ch + 48);
++	if (id > 15 || len == 0 || len > 64 || size < 16 || size > 64 || tx_base >= ACPM_SRAM_SIZE ||
++	    rx_base >= ACPM_SRAM_SIZE || tx_front >= ACPM_SRAM_SIZE || rx_front >= ACPM_SRAM_SIZE) {
++		return false;
++	}
++	uint32_t front = acpm_rd(tx_front), next = (front + 1) % len;
++	if (front >= len || next == acpm_rd(tx_rear)) {
++		return false;                           /* full (or not ours to read) */
++	}
++	if (++acpm_seq >= 64) {
++		acpm_seq = 1;
++	}
++	cmd[0] = (cmd[0] & ~(0x3fu << 16)) | (acpm_seq << 16);
++	for (unsigned k = 0; k < 4; k++) {
++		acpm_wr(tx_base + size * front + 4 * k, cmd[k]);
++	}
++	acpm_wr(tx_front, next);
++	*(volatile uint32_t *)(acpm_mbox + 0x08) = (1u << id) << 16;   /* INTGR0: to the APM */
++	__asm__ volatile ("dsb sy" ::: "memory");
++	for (int t = 0; t < 5000; t++) {
++		uint32_t rear = acpm_rd(rx_rear), rfront = acpm_rd(rx_front);
++		if (rear < len && rfront < len) {
++			for (uint32_t i = rear; i != rfront; i = (i + 1) % len) {
++				uint32_t w0 = acpm_rd(rx_base + size * i);
++				if (((w0 >> 16) & 0x3f) != acpm_seq) {
++					continue;
++				}
++				for (unsigned k = 0; k < 4; k++) {
++					cmd[k] = acpm_rd(rx_base + size * i + 4 * k);
++				}
++				if (i != rear) {
++					for (unsigned k = 0; k < size / 4; k++) {
++						acpm_wr(rx_base + size * i + 4 * k, acpm_rd(rx_base + size * rear + 4 * k));
++					}
++				}
++				rear = (rear + 1) % len;
++				acpm_wr(rx_rear, rear);
++				if (rear == acpm_rd(rx_front)) {
++					*(volatile uint32_t *)(acpm_mbox + 0x20) = 1u << id;   /* INTCR1 */
++				}
++				return true;
++			}
++		}
++		delay(10);
++	}
++	return false;
++}
++
++static void
++acpm_dvfs_setup(void)
++{
++	int on = 1;
++	PE_parse_boot_argn("b1dvfs", &on, sizeof(on));
++	if (!on) {
++		return;
++	}
++	acpm_sram = ml_io_map(ACPM_SRAM_PA, ACPM_SRAM_SIZE);
++	acpm_mbox = ml_io_map(ACPM_MBOX_PA, 0x1000);
++	if (!acpm_sram || !acpm_mbox) {
++		return;
++	}
++	printf("B1 DVFS: ACPM channels at %#x, %u for the AP, DVFS channel id %u, queue %u x %u\n",
++	    acpm_rd(ACPM_INITDATA + 8), acpm_rd(ACPM_INITDATA + 24),
++	    acpm_rd(acpm_rd(ACPM_INITDATA + 8) + ACPM_CH_DVFS * ACPM_CH_SIZE),
++	    acpm_rd(acpm_rd(ACPM_INITDATA + 8) + ACPM_CH_DVFS * ACPM_CH_SIZE + 52),
++	    acpm_rd(acpm_rd(ACPM_INITDATA + 8) + ACPM_CH_DVFS * ACPM_CH_SIZE + 56));
++	static const struct { uint32_t id; const char *arg; int khz; const char *name; } want[] = {
++		{ 2, "b1_cl0", 1950000, "little" },
++		{ 3, "b1_cl1", 2106000, "mid" },
++		{ 4, "b1_cl2", 2314000, "big" },
++		{ 10, "b1_g3d", 455000, "GPU" },
++	};
++	for (unsigned i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
++		int khz = want[i].khz;
++		PE_parse_boot_argn(want[i].arg, &khz, sizeof(khz));
++		if (khz <= 0) {
++			continue;
++		}
++		uint32_t get[4] = { want[i].id, 0, 1 /* FREQ_GET */, 0 };
++		bool got = acpm_dvfs_call(get);
++		uint32_t before = get[1];
++		uint32_t req[4] = { want[i].id, (uint32_t)khz, 0 /* FREQ_REQ */, 0 };
++		bool ok = acpm_dvfs_call(req);
++		uint32_t again[4] = { want[i].id, 0, 1, 0 };
++		bool got2 = acpm_dvfs_call(again);
++		printf("B1 DVFS: %s: %s%u kHz -> asked %d: %s (answer %#x %#x %#x %#x) -> now %s%u kHz\n", want[i].name,
++		    got ? "" : "(no answer) ", before, khz, ok ? "answered" : "NO ANSWER", req[0], req[1], req[2], req[3],
++		    got2 ? "" : "(no answer) ", again[1]);
++	}
++}
++
+ static bool
+ bg_bringup(void)
+ {
+@@ -370,6 +505,7 @@ bg_bringup(void)
+ 		printf("B1 GPU: G3D domain off; not touching the GPU\n");
+ 		return false;
+ 	}
++	acpm_dvfs_setup();
+ 	bg_clock_setup();
+ 	/* First GPU access: wait for a persistent-log flush (10 s) so a bus hang still leaves this line behind. */
+ 	printf("B1 GPU: about to read GPU_ID at %#x\n", BG_GPU_PA);
