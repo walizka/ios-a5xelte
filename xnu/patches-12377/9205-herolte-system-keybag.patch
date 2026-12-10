@@ -1,0 +1,58 @@
+diff --git a/bsd/dev/herolte_drop.c b/bsd/dev/herolte_drop.c
+index d3e8ed8..314a05a 100644
+--- a/bsd/dev/herolte_drop.c
++++ b/bsd/dev/herolte_drop.c
+@@ -129,6 +129,45 @@ hdrop_mkdir(const char *path, int mode, vfs_context_t ctx)
+ 	return error;
+ }
+ 
++/*
++ * iOS 26: the root image has no /private/var/keybags. keybagd then finds no
++ * systembag.kb and usermanagerd's boot task (UMD_INIT) writes no persona
++ * manifest (persona.kb), so every usermanagerd daemon aborts with "Daemon
++ * failed to load persona manifest" and SpringBoard/backboardd wait forever
++ * with nothing on the screen (boot 26k8). Make the directory and the plain
++ * system keybag that tools/mkiosroot.sh puts into new images.
++ */
++#define HDROP_SYSBAG    "/private/var/keybags/systembag.kb"
++static const char hdrop_sysbag[] =
++    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
++    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
++    "<plist version=\"1.0\"><dict><key>KeyBagKeys</key><data>U1dFRVQ=</data></dict></plist>\n";
++
++static void
++hdrop_keybags(void)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t vp = NULLVP;
++	int error, resid = 0;
++
++	error = hdrop_mkdir("/private/var/keybags", 0700, ctx);
++	if (error != 0 && error != EEXIST) {
++		printf("HEROLTE DROP: mkdir /private/var/keybags: %d\n", error);
++		return;
++	}
++	if (vnode_open(HDROP_SYSBAG, FREAD, 0, 0, &vp, ctx) == 0) {
++		vnode_close(vp, FREAD, ctx);
++		return;
++	}
++	error = vnode_open(HDROP_SYSBAG, FWRITE | O_CREAT | O_TRUNC, 0600, 0, &vp, ctx);
++	if (error == 0) {
++		error = vn_rdwr(UIO_WRITE, vp, (caddr_t)(uintptr_t)hdrop_sysbag, (int)(sizeof(hdrop_sysbag) - 1),
++		    0, UIO_SYSSPACE, IO_UNIT, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++		vnode_close(vp, FWRITE, ctx);
++	}
++	printf("HEROLTE DROP: made %s: %d\n", HDROP_SYSBAG, error);
++}
++
+ /* Write size bytes at payload offset data into path. */
+ static int
+ hdrop_file(struct hdrop_reader *r, const char *path, int mode, uint64_t data, uint64_t size,
+@@ -215,6 +254,7 @@ hdrop_thread(__unused void *arg, __unused wait_result_t wr)
+ 	for (unsigned i = 0; i < 3000; i++) {           /* up to 5 minutes */
+ 		if (rootvnode != NULLVP && vnode_mount(rootvnode) != NULL &&
+ 		    !vfs_isrdonly(vnode_mount(rootvnode))) {
++			hdrop_keybags();
+ 			hdrop_install();
+ 			return;
+ 		}
