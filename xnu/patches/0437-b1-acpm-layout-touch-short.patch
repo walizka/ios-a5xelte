@@ -1,0 +1,120 @@
+beyond1lte 0437: ACPM channel layout found at run time (72 or 64 bytes), raw table logged; touch: one-event reads only
+
+diff --git a/bsd/dev/beyond1lte_gpu.c b/bsd/dev/beyond1lte_gpu.c
+index 32c96ef..8a4e91d 100644
+--- a/bsd/dev/beyond1lte_gpu.c
++++ b/bsd/dev/beyond1lte_gpu.c
+@@ -358,9 +358,15 @@ bg_clock_fallback(void)
+ #define ACPM_SRAM_SIZE      0x30000u
+ #define ACPM_INITDATA       0x7000u
+ #define ACPM_CH_DVFS        5u
+-#define ACPM_CH_SIZE        72u                 /* struct ipc_channel */
++#define ACPM_CH_SIZE        72u                 /* struct ipc_channel (LineageOS headers) */
+ static vm_offset_t acpm_sram, acpm_mbox;
+ static uint32_t acpm_seq;
++/*
++ * 0437: the firmware's layout, found at run time. 0436 read the LineageOS one (72-byte channels, 13-word queue
++ * info) and got a queue of length 1 for the DVFS channel: wrong. Older ACPM has no rx_indr_buf_base/size
++ * (64-byte channels, q_len at +44, q_elem_size at +48, the AP->APM tx queue fields 8 bytes earlier).
++ */
++static uint32_t acpm_stride = ACPM_CH_SIZE, acpm_txq = 40, acpm_qlen = 52;
+ 
+ static uint32_t
+ acpm_rd(uint32_t off)
+@@ -384,11 +390,11 @@ acpm_dvfs_call(uint32_t cmd[4])
+ 	if (ap_max <= ACPM_CH_DVFS || ap_max > 32 || channels == 0 || channels >= ACPM_SRAM_SIZE) {
+ 		return false;
+ 	}
+-	uint32_t ch = channels + ACPM_CH_DVFS * ACPM_CH_SIZE;
+-	uint32_t id = acpm_rd(ch), len = acpm_rd(ch + 52), size = acpm_rd(ch + 56);
++	uint32_t ch = channels + ACPM_CH_DVFS * acpm_stride;
++	uint32_t id = acpm_rd(ch), len = acpm_rd(ch + acpm_qlen), size = acpm_rd(ch + acpm_qlen + 4);
+ 	uint32_t tx_rear = acpm_rd(ch + 16), tx_front = acpm_rd(ch + 20), tx_base = acpm_rd(ch + 24);
+-	uint32_t rx_rear = acpm_rd(ch + 40), rx_front = acpm_rd(ch + 44), rx_base = acpm_rd(ch + 48);
+-	if (id > 15 || len == 0 || len > 64 || size < 16 || size > 64 || tx_base >= ACPM_SRAM_SIZE ||
++	uint32_t rx_rear = acpm_rd(ch + acpm_txq), rx_front = acpm_rd(ch + acpm_txq + 4), rx_base = acpm_rd(ch + acpm_txq + 8);
++	if (id > 15 || len < 2 || len > 64 || size < 16 || size > 64 || tx_base >= ACPM_SRAM_SIZE ||
+ 	    rx_base >= ACPM_SRAM_SIZE || tx_front >= ACPM_SRAM_SIZE || rx_front >= ACPM_SRAM_SIZE) {
+ 		return false;
+ 	}
+@@ -448,11 +454,40 @@ acpm_dvfs_setup(void)
+ 	if (!acpm_sram || !acpm_mbox) {
+ 		return;
+ 	}
+-	printf("B1 DVFS: ACPM channels at %#x, %u for the AP, DVFS channel id %u, queue %u x %u\n",
+-	    acpm_rd(ACPM_INITDATA + 8), acpm_rd(ACPM_INITDATA + 24),
+-	    acpm_rd(acpm_rd(ACPM_INITDATA + 8) + ACPM_CH_DVFS * ACPM_CH_SIZE),
+-	    acpm_rd(acpm_rd(ACPM_INITDATA + 8) + ACPM_CH_DVFS * ACPM_CH_SIZE + 52),
+-	    acpm_rd(acpm_rd(ACPM_INITDATA + 8) + ACPM_CH_DVFS * ACPM_CH_SIZE + 56));
++	uint32_t chans = acpm_rd(ACPM_INITDATA + 8);
++	if (chans == 0 || chans + 12 * 72 >= ACPM_SRAM_SIZE) {
++		printf("B1 DVFS: no ACPM channel table (%#x)\n", chans);
++		return;
++	}
++	for (uint32_t row = 0; row < 12; row++) {           /* the raw table, 64 bytes a row */
++		uint32_t a = chans + row * 64;
++		printf("B1 DVFS: raw +%#x: %x %x %x %x %x %x %x %x %x %x %x %x %x %x %x %x\n", a,
++		    acpm_rd(a), acpm_rd(a + 4), acpm_rd(a + 8), acpm_rd(a + 12), acpm_rd(a + 16), acpm_rd(a + 20),
++		    acpm_rd(a + 24), acpm_rd(a + 28), acpm_rd(a + 32), acpm_rd(a + 36), acpm_rd(a + 40), acpm_rd(a + 44),
++		    acpm_rd(a + 48), acpm_rd(a + 52), acpm_rd(a + 56), acpm_rd(a + 60));
++	}
++	/* Which layout: the one where channel i has id i and a sane queue, for every channel up to 5. */
++	static const uint32_t stride[2] = { 72, 64 }, txq[2] = { 40, 32 }, qlen[2] = { 52, 44 };
++	int found = -1;
++	for (int l = 0; l < 2 && found < 0; l++) {
++		bool good = true;
++		for (uint32_t c = 0; c <= ACPM_CH_DVFS && good; c++) {
++			uint32_t b = chans + c * stride[l], len = acpm_rd(b + qlen[l]), size = acpm_rd(b + qlen[l] + 4);
++			good = acpm_rd(b) == c && len >= 2 && len <= 64 && size >= 16 && size <= 64;
++		}
++		if (good) {
++			found = l;
++		}
++	}
++	if (found < 0) {
++		printf("B1 DVFS: no ACPM channel layout fits: clocks left alone\n");
++		return;
++	}
++	acpm_stride = stride[found];
++	acpm_txq = txq[found];
++	acpm_qlen = qlen[found];
++	printf("B1 DVFS: ACPM layout %u-byte channels; DVFS queue %u x %u\n", acpm_stride,
++	    acpm_rd(chans + ACPM_CH_DVFS * acpm_stride + acpm_qlen), acpm_rd(chans + ACPM_CH_DVFS * acpm_stride + acpm_qlen + 4));
+ 	static const struct { uint32_t id; const char *arg; int khz; const char *name; } want[] = {
+ 		{ 2, "b1_cl0", 1950000, "little" },
+ 		{ 3, "b1_cl1", 2106000, "mid" },
+diff --git a/bsd/dev/beyond1lte_touch.c b/bsd/dev/beyond1lte_touch.c
+index 5a3c57c..a75e3dd 100644
+--- a/bsd/dev/beyond1lte_touch.c
++++ b/bsd/dev/beyond1lte_touch.c
+@@ -35,6 +35,7 @@ void beyond1lte_touch_probe(void);
+ static vm_offset_t bt_i2c, bt_usi, bt_gpp;
+ static vm_offset_t bt_alive;               /* 0433: ALIVE pins, the IC interrupt line GPA1-0 */
+ static unsigned bt_irq_seen, bt_idle_polls, bt_irq_told;
++static int bt_long_reads;                  /* boot-arg b1touch_long=1: the 0x61 read of the other events */
+ static int bt_sleep;
+ static unsigned bt_timeout_us = 100000, bt_fail_logs;
+ static uint8_t bt_last_cmd;
+@@ -458,6 +459,14 @@ bt_thread(__unused void *arg, __unused wait_result_t wr)
+ 			 * half way (0421) and the bus never came back. */
+ 			unsigned count = (ev[0][0] & 3) == 0 ? (ev[0][7] & 0x3f) : 0;
+ 			count = count < 7 ? count : 7;
++			/*
++			 * 0437: no long 0x61 read at all while the interrupt line is used: it still stopped half way
++			 * (done=12..47 of 56, boot ios28) while the one-event reads went through. The next event is read
++			 * with 0x60 on the next pass, 1 ms later, as long as the line stays low.
++			 */
++			if (bt_alive != 0 && !bt_long_reads) {
++				count = 0;
++			}
+ 			if (count) {
+ 				ok = bt_command(0x61, ev[1], count * BT_EVENT);
+ 				for (unsigned i = 1; ok && i <= count; i++) {
+@@ -508,6 +517,7 @@ beyond1lte_touch_probe(void)
+ 	bt_gpp = ml_io_map(BT_GPP_PA, 0x1000);
+ 	int irq = 1;
+ 	PE_parse_boot_argn("b1touch_irq", &irq, sizeof(irq));
++	PE_parse_boot_argn("b1touch_long", &bt_long_reads, sizeof(bt_long_reads));
+ 	bt_alive = irq ? ml_io_map(0x15850000, 0x1000) : 0;     /* ALIVE pin controller: GPA1 at +0x20 */
+ 	if (!bt_i2c || !bt_usi || !bt_gpp) {
+ 		printf("B1 TOUCH: MMIO mapping failed\n");
