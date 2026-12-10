@@ -1,0 +1,60 @@
+beyond1lte 0438: ACPM one-slot DVFS queue handled as Samsung does; FREQ_REQ only after FREQ_GET answers
+
+diff --git a/bsd/dev/beyond1lte_gpu.c b/bsd/dev/beyond1lte_gpu.c
+index 8a4e91d..726e6d4 100644
+--- a/bsd/dev/beyond1lte_gpu.c
++++ b/bsd/dev/beyond1lte_gpu.c
+@@ -394,13 +394,31 @@ acpm_dvfs_call(uint32_t cmd[4])
+ 	uint32_t id = acpm_rd(ch), len = acpm_rd(ch + acpm_qlen), size = acpm_rd(ch + acpm_qlen + 4);
+ 	uint32_t tx_rear = acpm_rd(ch + 16), tx_front = acpm_rd(ch + 20), tx_base = acpm_rd(ch + 24);
+ 	uint32_t rx_rear = acpm_rd(ch + acpm_txq), rx_front = acpm_rd(ch + acpm_txq + 4), rx_base = acpm_rd(ch + acpm_txq + 8);
+-	if (id > 15 || len < 2 || len > 64 || size < 16 || size > 64 || tx_base >= ACPM_SRAM_SIZE ||
++	if (id > 15 || len < 1 || len > 64 || size < 16 || size > 64 || tx_base >= ACPM_SRAM_SIZE ||
+ 	    rx_base >= ACPM_SRAM_SIZE || tx_front >= ACPM_SRAM_SIZE || rx_front >= ACPM_SRAM_SIZE) {
+ 		return false;
+ 	}
+-	uint32_t front = acpm_rd(tx_front), next = (front + 1) % len;
+-	if (front >= len || next == acpm_rd(tx_rear)) {
+-		return false;                           /* full (or not ours to read) */
++	/*
++	 * 0438: the DVFS channel's queue has ONE slot (boot ios29's table: channel 5, type 2, q_len 1), and
++	 * Samsung's driver (whose kernel in TWRP runs the cores at 1.95/2.6 GHz through this very channel) sends
++	 * when (front + 1) wrapped to the length is not rear. Wait for that up to 20 ms like it does; with a single
++	 * slot, send after that anyway (what the pointers then were is logged).
++	 */
++	uint32_t front = acpm_rd(tx_front), next = front + 1 >= len ? 0 : front + 1;
++	static unsigned told;
++	if (told < 6) {
++		told++;
++		printf("B1 DVFS: send: tx front %u rear %u, rx front %u rear %u, len %u, INTSR1 %#x\n", front,
++		    acpm_rd(tx_rear), acpm_rd(rx_front), acpm_rd(rx_rear), len, *(volatile uint32_t *)(acpm_mbox + 0x28));
++	}
++	for (int t = 0; t < 2000 && next == acpm_rd(tx_rear); t++) {
++		delay(10);
++	}
++	if (front >= len && len > 1) {
++		return false;
++	}
++	if (front >= len) {
++		front = 0;
+ 	}
+ 	if (++acpm_seq >= 64) {
+ 		acpm_seq = 1;
+@@ -473,7 +491,7 @@ acpm_dvfs_setup(void)
+ 		bool good = true;
+ 		for (uint32_t c = 0; c <= ACPM_CH_DVFS && good; c++) {
+ 			uint32_t b = chans + c * stride[l], len = acpm_rd(b + qlen[l]), size = acpm_rd(b + qlen[l] + 4);
+-			good = acpm_rd(b) == c && len >= 2 && len <= 64 && size >= 16 && size <= 64;
++			good = acpm_rd(b) == c && len >= 1 && len <= 64 && size >= 16 && size <= 64;
+ 		}
+ 		if (good) {
+ 			found = l;
+@@ -504,7 +522,7 @@ acpm_dvfs_setup(void)
+ 		bool got = acpm_dvfs_call(get);
+ 		uint32_t before = get[1];
+ 		uint32_t req[4] = { want[i].id, (uint32_t)khz, 0 /* FREQ_REQ */, 0 };
+-		bool ok = acpm_dvfs_call(req);
++		bool ok = got && before != 0 && acpm_dvfs_call(req);   /* only once the APM has answered a question */
+ 		uint32_t again[4] = { want[i].id, 0, 1, 0 };
+ 		bool got2 = acpm_dvfs_call(again);
+ 		printf("B1 DVFS: %s: %s%u kHz -> asked %d: %s (answer %#x %#x %#x %#x) -> now %s%u kHz\n", want[i].name,
